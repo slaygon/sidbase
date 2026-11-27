@@ -1,0 +1,18 @@
+<svg
+  xmlns="http://www.w3.org/2000/svg"
+  width="297"
+  height="247"
+  viewBox="27 45 297 247"
+  fill="currentColor"
+>
+  <path d="M102 45H168L135 79Z" />
+  <path d="M128 79H143V292H128Z" />
+  <path d="M54 84H113V121H54Z" />
+  <path d="M158 84H311V121H158Z" />
+  <path d="M27 135H113V172H27Z" />
+  <path d="M158 135H284V172H158Z" />
+  <path d="M87 186H113V224H87Z" />
+  <path d="M158 186H324V224H158Z" />
+  <path d="M31 237H113V275H31Z" />
+  <path d="M158 237H222V275H158Z" />
+</svg>

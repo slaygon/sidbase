@@ -1,0 +1,5 @@
+# The Rust every build of SIDbase is made with. rustup installs it on the first build in this
+# tree, with the standard library's sources that rust-analyzer reads.
+[toolchain]
+channel = "1.99.1"
+components = ["rust-src"]

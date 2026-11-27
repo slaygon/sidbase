@@ -1,0 +1,14 @@
+# egui-daw: egui widgets for DAW-style editors, kept in a repository of its own so other
+# projects can use it.
+[workspace]
+resolver = "2"
+members = [
+    "crates/egui-daw",
+]
+
+[workspace.package]
+edition = "2021"
+license = "MIT"
+
+[workspace.dependencies]
+egui = "0.37"

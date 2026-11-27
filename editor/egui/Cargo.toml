@@ -1,0 +1,61 @@
+[package]
+name = "sidbase"
+version = "0.6.4"
+edition = "2021"
+rust-version = "1.95"
+description = "SIDbase native editor: eframe front-end over sidcore + egui-daw."
+default-run = "sidbase"
+
+[[bin]]
+name = "sidbase"
+path = "src/main.rs"
+
+[dependencies]
+# Already a transitive dependency through sidcore; named here because `--import` writes the
+# SaveFile itself (main.rs `run_import`).
+serde_json = "1"
+# The emoji fonts egui bundled by default until 0.37: the About page's heart, and the symbols a
+# song's or a file's name may hold, drawn the same on every machine.
+egui = { version = "0.37", features = ["monochrome_emoji_fonts"] }
+# wgpu (default) on Windows/macOS -- Metal/DXGI, and Apple has deprecated OpenGL. Linux adds the
+# glow feature below and main.rs selects it there: on X11, wgpu/winit apps trail badly on window
+# resize (they skip the _NET_WM_SYNC_REQUEST frame-sync normal GL apps use); glow resizes cleanly.
+# egui rendering is identical either way.
+eframe = "0.37"
+egui_commonmark = { version = "0.26", default-features = false, features = ["pulldown_cmark"] }
+egui-daw = { path = "../../egui-daw/crates/egui-daw" }
+sidcore = { path = "../sidcore" }
+midir = "0.11"
+# The buttons a Native Instruments KONTROL keyboard reports over USB HID and on no MIDI port
+# (`kontrol.rs`). The pure-Rust backends on Linux and Windows, so neither build compiles C or links
+# libudev; on macOS the device is opened shared, so NI's own software can read it beside us.
+hidapi = { version = "2.6", default-features = false, features = ["linux-native-basic-udev", "windows-native", "macos-shared-device"] }
+# Local time with its offset, which the standard library cannot give: the import record's dates
+# (when a file was imported, to tell whether it has moved on since).
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+
+# Linux-only glow renderer (see the eframe note above); Windows/macOS stay on wgpu.
+[target.'cfg(target_os = "linux")'.dependencies]
+eframe = { version = "0.37", features = ["glow"] }
+# The X11 compositor check, the monitor's refresh and the keep-composited hint on the window
+# (main.rs, x11pace), and what the keyboard prints on its keys (keycaps.rs). winit already builds
+# all three, x11rb with randr and xkb, so they compile nothing new.
+x11rb = { version = "0.13", default-features = false, features = ["randr", "xkb"] }
+xkeysym = "0.2"
+raw-window-handle = "0.6"
+
+# Finder hands a dropped or double-clicked .sidbase over as an Apple Event (src/macos.rs).
+# The versions eframe links, with default features off: these crates otherwise bind
+# every class in the framework.
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+block2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "block2", "NSAppleEventDescriptor", "NSAppleEventManager", "NSNotification", "NSOperation", "NSString", "NSURL"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication"] }
+
+# egui-winit, vendored with its local changes marked SIDBASE LOCAL DIVERGENCE (editor/vendor/egui-winit,
+# VENDORED.md). Re-vendor it with every egui upgrade: cargo only warns that a patch went unused.
+# cpal the same way (editor/vendor/cpal), its ASIO clock fixed until a cpal release has the fix.
+[patch.crates-io]
+egui-winit = { path = "../vendor/egui-winit" }
+cpal = { path = "../vendor/cpal" }

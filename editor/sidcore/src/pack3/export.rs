@@ -1,0 +1,897 @@
+//! The `.sid` and raw exports on player3: the preview's own image, written out. `image::build` at
+//! the preview address is what the editor plays, so a composer saves the bytes they have been
+//! hearing, and the audition toggle is a no-op by construction.
+//!
+//! **Relocation.** A base other than the preview's moves the player and its blob together, by
+//! the same amount: the gap between them and both low bytes are preserved, so every page seam the
+//! code and the tables sit on is the one they sat on at `$0800`. That is why relocation here is
+//! not a cost question -- it is register- and cycle-identical at every page that fits, and there
+//! is no low byte to sweep for layout luck: player3's blob tables begin at the first page
+//! boundary at or after its base, whatever that base is (`Packed::swing_off`), so table alignment
+//! is base-independent by construction.
+//!
+//! The state block and, under `FREQ_GEN`, the generated frequency table travel with it:
+//! `player3.s` orgs them off the code's own page (`STATE_ADDR`, `FREQ_ADDR`), so the claim is one
+//! contiguous span that moves as a whole. At an absolute `$0300` and `$0400` they would sit on top
+//! of the KERNAL vectors, `$0314/$0315` among them, which `init`'s state clear zeroes, and a
+//! relocated export would leave them behind.
+//!
+//! What a base can get wrong is placement, and both ways are refused with the addresses in them:
+//! an image whose tail runs into the I/O page, and one whose claim reaches down into `$0000-$03ff`
+//! -- the zero page, the stack and the vector page, which is the range libsidplayfp will not
+//! relocate into either.
+use super::image::{self, Image3};
+use super::Opts;
+use crate::song::Song;
+
+/// Where the player loads when no base is named: the preview's own address, so an export left
+/// alone is the bytes the composer heard.
+pub const EXPORT_PLAYER_ADDR: u16 = crate::edpack3::PREVIEW_PLAYER_ADDR;
+
+/// The first address the player may not occupy: `$d000` is the I/O page, and the player drives the
+/// SID through it, so it runs with I/O visible and the image has to end below it.
+const IO_BASE: u32 = 0xd000;
+
+/// The lowest address the claim may reach. `$0000-$03ff` is the zero page, the stack and the
+/// vector/tape-buffer page -- the same range `reloc_range` below refuses to offer a relocating
+/// sidplayer, for libsidplayfp's own reason, so the two ends of this file agree about it.
+const LOWEST_CLAIM: u32 = 0x0400;
+
+/// The PAL raster frame in cycles: the 1x period of CIA 1 timer A.
+const PAL_FRAME: u32 = crate::PAL_FRAME as u32;
+
+/// The PSID v2 header's speed word, big-endian; `psid_header` writes 0 (every subtune on vsync).
+const PSID_SPEED: usize = 0x12;
+
+pub struct Linked {
+    /// The load word, then the player, its gap and the blob: `Image3::ram` over the image.
+    pub prg: Vec<u8>,
+    pub init: u16,
+    pub play: u16,
+    /// Calls to `play` per frame, the header's MULTI byte.
+    pub calls: u8,
+    pub image: Image3,
+}
+
+impl Linked {
+    /// One past the last byte of the loaded image.
+    pub fn end(&self) -> u32 {
+        self.image.player_addr as u32 + (self.prg.len() - 2) as u32
+    }
+}
+
+/// How an export is laid out: the export's own choices, none of them the song's. `Default` is
+/// the preview's image at the preview's address, so an export left alone is the bytes the
+/// composer heard.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Layout {
+    /// where the player loads; `None` is `EXPORT_PLAYER_ADDR`
+    pub base: Option<u16>,
+    /// player3's zero-page pointer; `None` is its own `$fc/$fd`
+    pub zp: Option<u8>,
+    /// The compact layout: no alignment inside the code, the blob straight after it with its
+    /// tables unaligned, and the state region after the blob, so the claim is one block. It writes
+    /// the registers the default layout writes, in the same order, but not on the same cycles --
+    /// an indexed read pays a cycle where a table now crosses a page -- so it is an option and not
+    /// the default.
+    pub compact: bool,
+    /// Under `compact`: the bytes a placement search may spend past the first pads that link.
+    /// `None` takes the first. The compact layout's cycle cost is where its pads land, and a
+    /// search of 16 bytes takes back most of it for a few bytes of padding.
+    pub search: Option<u16>,
+}
+
+impl From<&crate::song::ExportSettings> for Layout {
+    fn from(e: &crate::song::ExportSettings) -> Layout {
+        Layout { base: e.base, zp: e.zp, compact: e.compact, search: (e.compact && e.search > 0).then_some(e.search) }
+    }
+}
+
+/// The CIA stub `build_sid` appends to a multispeed song's image. Its length is reserved by the
+/// compact layout before the state region: `init` clears the state, and a stub lying in it would
+/// be wiped by the very call it jumps to, so a second `init` through the PSID's init address
+/// would run zeroes.
+const CIA_STUB_LEN: u16 = 13;
+
+/// What the player claims outside the file: the state block, and under `FREQ_GEN` the table `init`
+/// generates. Neither is in the file -- `init` writes both -- so an integrator handed only the
+/// image span is handed the smaller half. Each span is [lo, hi): `state_end` is the label past the
+/// last state byte, and the table is two 128-byte halves from `freq_lo`.
+///
+/// Derived from the image's own symbols and never restated: a second statement of an address is
+/// how a claim drifts from what the player actually touches. `player3.s` computes both off the
+/// code's page unless the layout binds them, and either way the symbols are where they went.
+pub fn claim_below(im: &Image3) -> Result<Vec<(&'static str, u16, u16)>, String> {
+    let sym = |n: &str| im.sym(n).ok_or_else(|| format!("player3 has no `{n}`"));
+    let mut v = vec![("state", sym("state_begin")?, sym("state_end")?)];
+    if im.packed.freq_gen {
+        v.push(("frequency table", sym("freq_lo")?, sym("freq_lo")? + 256));
+    }
+    Ok(v)
+}
+
+/// The lowest address a song's claim reaches at its base: the bottom of `claim_below`, or the code
+/// itself if that is lower.
+fn claim_floor(l: &Linked) -> Result<u32, String> {
+    let below = claim_below(&l.image)?;
+    Ok(below.iter().map(|&(_, lo, _)| lo as u32)
+        .chain([l.image.player_addr as u32])
+        .min()
+        .expect("the chain always carries the code's own address"))
+}
+
+pub fn link(song: &Song, player_addr: u16) -> Result<Linked, String> {
+    link_in(song, &Layout { base: Some(player_addr), ..Layout::default() })
+}
+
+/// Do `n` bytes at `a` stay inside one page?
+fn one_page(a: usize, n: usize) -> bool {
+    n == 0 || (a ^ (a + n - 1)) & !255 == 0
+}
+
+/// The blob straight after the code at `first.code_end + pad`, its tables unaligned
+/// (`Packed::swing_off` under `Opts::compact`). The code's size does not depend on where the blob
+/// or the state sits, so one rebuild is the whole layout -- and a moved `code_end` refuses rather
+/// than overlaps. `play.swld` patches only the low byte of the swing read, so the swing tables
+/// must share a page: the default layout page-aligns them, the c2 build's own check sits under
+/// `#ifndef NO_BLOB`, and the in-process image never runs it -- a straddle played wrong silently.
+fn blob_after_code(song: &Song, o: &mut Opts, player_addr: u16, first: &Image3, pad: u16) -> Result<Image3, String> {
+    o.compact = true;
+    o.blob_addr = first.code_end + pad;
+    let img = image::build(song, o, player_addr)?;
+    if img.code_end != first.code_end || img.blob_addr != o.blob_addr {
+        return Err(format!("the compact layout moved under itself: code_end ${:04x} -> ${:04x}, blob ${:04x} -> ${:04x}",
+                           first.code_end, img.code_end, o.blob_addr, img.blob_addr));
+    }
+    let (sw, n) = (img.blob_addr as usize + img.packed.swing_off(), img.packed.swing_tabs.len());
+    if !one_page(sw, n) {
+        return Err(format!("swing tables cross a page: ${sw:04x}..${:04x}", sw + n));
+    }
+    Ok(img)
+}
+
+/// The next `CMD_PAD` worth building after `pad` was refused with `err`: the first at which the
+/// labels of the rule that refused it share a page, from where they fall at pad 0 (`at0`). Each
+/// rule is named by its `.assert` message and carries exactly the labels `player3.s` tests, so no
+/// pad in between can pass. Too few labels here only steps shorter than it could; a label the
+/// player's rule does not test would step over a pad that fits.
+fn next_pad(at0: &[(String, u16)], err: &str, pad: u16) -> u16 {
+    const LAWS: [(&str, &[&str], u16); 4] = [
+        ("effect entries cross a page", &["fx_none", "fx_1", "fx_2", "fx_3", "fx_4", "fx_5", "fx_6", "fx_7"], 0),
+        ("fx_late crosses fx_none's page", &["fx_none", "fx_late"], 0),
+        ("command handlers cross a page under CMD_LOW", &["cmd_page", "cmd_end"], 1),     // cmd_end - 1
+        ("CMD_VSKIP's effect entries cross fx_none's page", &["fx_none", "fx_8", "fx_9"], 0),
+    ];
+    let Some((_, names, last_back)) = LAWS.iter().find(|(msg, _, _)| err.contains(msg)) else { return pad + 1 };
+    let at: Vec<u32> = names.iter().enumerate().filter_map(|(k, n)| {
+        let a = at0.iter().find(|(s, _)| s == n)?.1 as u32;
+        Some(if k + 1 == names.len() { a - *last_back as u32 } else { a })
+    }).collect();
+    let (Some(&lo), Some(&hi)) = (at.iter().min(), at.iter().max()) else { return pad + 1 };
+    (pad as u32 + 1..256).find(|p| (lo + p) >> 8 == (hi + p) >> 8).map_or(pad + 1, |p| p as u16)
+}
+
+/// The compact layout, searched. Two page rules the default layout keeps by alignment are kept
+/// by the smallest pad instead: the effect entries share a page (`CMD_PAD`, found by asking the
+/// assembler, whose `.assert`s are the rule's one statement) and the swing tables share one (the
+/// blob pad, which is arithmetic). Then the state region goes after the blob -- past the room a
+/// multispeed `.sid`'s CIA stub needs -- and inside one page, because an indexed read pays a
+/// cycle where `base + X` crosses a page and the default layout's state never does.
+///
+/// With a `budget` the pads are searched past the first that link, `choose_base`'s way: every
+/// (CMD_PAD, blob pad) within that many bytes of the first fit is played `CHOOSE_PRESCREEN` frames,
+/// the best `CHOOSE_KEEP` and the first fit are re-played `CHOOSE_FRAMES`, and the lowest peak wins,
+/// then the mean, then the bytes -- so a search never reads worse than none. The candidates run
+/// with the state where the default layout has it: its place is cycle-neutral inside one page.
+fn compact(song: &Song, o: &mut Opts, player_addr: u16, budget: Option<u16>) -> Result<Image3, String> {
+    if o.freq_gen {
+        return Err("the compact layout with a generated frequency table is not built: the table \
+                    wants a page of its own, and no song has asked for the pair".into());
+    }
+    o.pad_trim = true;
+    let page_law = |e: &str| e.contains("assertion failed") && (e.contains("cross a page") || e.contains("fx_none's page"));
+    // The smallest pad is still the assembler's to grant -- every candidate is a real build --
+    // but it is not tried a byte at a time: one build per byte can be over a hundred builds, more
+    // than a second of a debug editor's frame. Everything past the pad moves with it byte for
+    // byte, so from where the labels fall at pad 0 the next pad at which the refused rule's own
+    // labels share a page is arithmetic, and no pad before it can pass. A rule this does not
+    // know, or a label it cannot find, steps one byte.
+    let mut first = None;
+    let mut pad = 0u16;
+    let mut at0: Option<Vec<(String, u16)>> = None;
+    while pad < 256 {
+        o.cmd_pad = pad;
+        match image::build(song, o, player_addr) {
+            Ok(img) => { first = Some(img); break; }
+            Err(e) if page_law(&e) => {
+                if at0.is_none() {
+                    let mut o0 = o.clone();
+                    o0.cmd_pad = 0;
+                    at0 = Some(image::labels_lenient(song, &o0, player_addr)?.0);
+                }
+                pad = next_pad(at0.as_deref().unwrap_or(&[]), &e, pad);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    let mut first = first.ok_or("no CMD_PAD under 256 keeps the effect entries inside one page")?;
+    let swing = first.packed.swing_tabs.len();
+    let mut pad = (0..256usize).find(|&b| one_page(first.code_end as usize + b, swing))
+        .expect("a table of at most a page fits at a page boundary") as u16;
+    if let Some(budget) = budget {
+        let (c0, size0) = (o.cmd_pad, first.code_end as u32 + pad as u32);
+        let calls = first.packed.multi.max(1) as u32;
+        let mut scored: Vec<(u32, f64, u32, u16, u16)> = Vec::new();      // peak, mean, bytes, CMD_PAD, blob pad
+        for c in c0..=c0.saturating_add(budget).min(255) {
+            let mut oc = o.clone();
+            oc.cmd_pad = c;
+            let head = match image::build(song, &oc, player_addr) {
+                Ok(img) => img,
+                Err(e) if page_law(&e) => continue,
+                Err(e) => return Err(e),
+            };
+            for b in 0..=budget {
+                let size = head.code_end as u32 + b as u32;
+                if size > size0 + budget as u32 {
+                    break;
+                }
+                if !one_page(head.code_end as usize + b as usize, swing) {
+                    continue;
+                }
+                let img = blob_after_code(song, &mut oc.clone(), player_addr, &head, b)?;
+                let (p, m) = score(&img, CHOOSE_PRESCREEN, calls)?;
+                scored.push((p, m, size.saturating_sub(size0), c, b));
+            }
+        }
+        let by = |a: &(u32, f64, u32, u16, u16), b: &(u32, f64, u32, u16, u16)|
+            a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)).then(a.2.cmp(&b.2)).then(a.3.cmp(&b.3));
+        scored.sort_by(by);
+        let mut finalists: Vec<(u16, u16)> = scored.iter().take(CHOOSE_KEEP).map(|x| (x.3, x.4)).collect();
+        if !finalists.contains(&(c0, pad)) {
+            finalists.push((c0, pad));
+        }
+        let mut finals = Vec::new();
+        for (c, b) in finalists {
+            let mut oc = o.clone();
+            oc.cmd_pad = c;
+            let head = image::build(song, &oc, player_addr)?;
+            let img = blob_after_code(song, &mut oc, player_addr, &head, b)?;
+            let (p, m) = score(&img, CHOOSE_FRAMES, calls)?;
+            finals.push(((p, m, (head.code_end as u32 + b as u32).saturating_sub(size0), c, b), head));
+        }
+        finals.sort_by(|a, b| by(&a.0, &b.0));
+        let ((_, _, _, c, b), head) = finals.swap_remove(0);
+        (o.cmd_pad, first, pad) = (c, head, b);
+    }
+    let placed = blob_after_code(song, o, player_addr, &first, pad)?;
+    let sym = |n: &str| placed.sym(n).ok_or_else(|| format!("player3 has no `{n}`"));
+    let size = (sym("state_end")? - sym("state_begin")?) as usize;
+    let tail = if placed.packed.multi > 1 { CIA_STUB_LEN as usize } else { 0 };
+    let mut at = placed.blob_addr as usize + placed.blob.len() + tail;
+    if size <= 256 && !one_page(at, size) {
+        at = (at + 255) & !255;
+    }
+    if at + size > IO_BASE as usize {
+        return Err(format!("the compact layout puts the state at ${at:04x}, past the I/O page at $d000"));
+    }
+    o.state_addr = Some(at as u16);
+    blob_after_code(song, o, player_addr, &first, pad)
+}
+
+/// Last clip wins with the loop on: what the export packs is the loop's -- the song from the start
+/// point to the end point, going back to the loop point, with `init` running what is in force at
+/// the start (`Song::export_cut`). The one statement of it, read by every export (`link_in`). The
+/// preview plays the whole song, its loop wrapping it.
+pub fn export_view(song: &Song, o: &mut Opts) -> Result<Option<Song>, String> {
+    let Some(cut) = song.export_cut() else { return Ok(None) };
+    let (a, ..) = song.export_range().expect("a cut has a range");
+    o.song_loop = Some(cut.song_loop);
+    o.start = cut.start;
+    o.swung = cut.swung;
+    // Under INS_ROUTE an instrument select routes the filter (SidFactory2's flag) and no command
+    // carries it, so the routing in force at the start is read off the editor's own replay -- the
+    // seek's -- and carried in as a routing row last: `c_frout` puts it and republishes the control
+    // byte as the select did, from a `flt_last` that is 0 there as at `init`. A command that set the
+    // filter after the last select left the control byte its own, and its row already carries that.
+    if a > 0 {
+        let full = image::build(song, &Opts::for_song(song, ""), EXPORT_PLAYER_ADDR)?;
+        if full.packed.axes.ins_route {
+            let mut m = crate::edpack3::Preview::new(full)?;
+            m.init();
+            m.seek(a)?;
+            if let (Some(rout), Some(ctl)) = (m.peek("flt_rout"), m.peek_at("play.fctl", 1)) {
+                if rout == ctl {
+                    o.start.push((0, [crate::cmds::FROUTE, rout, 0]));
+                }
+            }
+        }
+    }
+    Ok(Some(cut.song))
+}
+
+/// `link`, laid out as `lay` asks.
+pub fn link_in(song: &Song, lay: &Layout) -> Result<Linked, String> {
+    let player_addr = lay.base.unwrap_or(EXPORT_PLAYER_ADDR);
+    // $00/$01 is the 6510's own port: storing the pointer there rewrites the memory map, on
+    // hardware and in sidplayfp, and never in cpu6502, which is RAM throughout. $ff needs no test
+    // here -- the assembler refuses a `ZP+1` of $0100.
+    if let Some(z) = lay.zp.filter(|&z| z < 2) {
+        return Err(format!("zero page ${z:02x}: $00/$01 is the 6510's I/O port, which the player's \
+                            pointer would overwrite -- use $02-$fe"));
+    }
+    let mut o = Opts::for_song(song, "");
+    let cut = export_view(song, &mut o)?;
+    let song = cut.as_ref().unwrap_or(song);
+    o.zp = lay.zp;
+    // The blob travels with the player, by the same offset: the gap and both low bytes are
+    // preserved, which is what makes a relocated image the previewed one moved rather than a
+    // different layout. `Opts::blob_addr` stays the anchor a caller may move (`--blob-addr`).
+    o.blob_addr = o.blob_addr.wrapping_add(player_addr.wrapping_sub(EXPORT_PLAYER_ADDR));
+    // The `GOC_*` environment switches, mapped onto the same fields here and read nowhere
+    // below. A per-song experiment chooses its own pads, so there is no search on this path: GOC_COMPACT
+    // places the blob GOC_BLOB_PAD bytes after the code (PAD_TRIM and CMD_PAD reach it through
+    // GOC_ARMS), and GOC_STATE places the state region.
+    if let Ok(v) = std::env::var("GOC_STATE") {
+        let a = u16::from_str_radix(v.trim_start_matches('$').trim_start_matches("0x"), 16)
+            .map_err(|e| format!("GOC_STATE: {e}"))?;
+        o.state_addr = Some(a);
+    }
+    // Every candidate below rates the song's bend lines by one measurement of them.
+    image::measure_into(song, &mut o, player_addr)?;
+    let image = if lay.compact {
+        compact(song, &mut o, player_addr, lay.search)?
+    } else if std::env::var_os("GOC_COMPACT").is_some() {
+        let pad: u16 = std::env::var("GOC_BLOB_PAD").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
+        let first = image::build(song, &o, player_addr)?;
+        blob_after_code(song, &mut o, player_addr, &first, pad).map_err(|e| format!("GOC_COMPACT: {e}"))?
+    } else {
+        image::build(song, &o, player_addr)?
+    };
+    let sym = |n: &str| image.sym(n).ok_or_else(|| format!("player3 has no `{n}`"));
+    let (init, play) = (sym("init")?, sym("play")?);
+    let end = image.blob_addr as usize + image.blob.len();
+    let mut prg = player_addr.to_le_bytes().to_vec();
+    prg.extend_from_slice(&image.ram[player_addr as usize..end]);
+    let calls = image.packed.multi.max(1);
+    let l = Linked { prg, init, play, calls, image };
+    // The two ways a base can be wrong, each refused with the addresses in it -- a base is a
+    // caller's argument, and "it assembled" is not "it plays". An image whose tail crosses $d000
+    // writes over the SID it is driving; one whose claim reaches under $0400 puts the state block
+    // on the zero page, the stack or the KERNAL vectors. The assembler emits both without a word.
+    if l.end() > IO_BASE {
+        let size = l.end() - player_addr as u32;
+        return Err(format!(
+            "the image at ${player_addr:04x} ends at ${:04x}, past the I/O page at $d000 \
+             ({size} bytes; the highest page it fits at is ${:04x})",
+            l.end(), (IO_BASE - size) & !0xff));
+    }
+    let floor = claim_floor(&l)?;
+    if floor < LOWEST_CLAIM {
+        let what = claim_below(&l.image)?.iter().find(|&&(_, lo, _)| lo as u32 == floor)
+            .map(|&(w, _, _)| w).unwrap_or("code");
+        return Err(format!(
+            "the image at ${player_addr:04x} puts its {what} at ${floor:04x}, inside the zero \
+             page, the stack and the vector page ($0000-$03ff) -- the lowest base this song \
+             takes is ${:04x}", LOWEST_CLAIM + (player_addr as u32 - floor)));
+    }
+    Ok(l)
+}
+
+/// The lowest page an export fits at, and the highest, with the count between them. The low end is
+/// the first page whose claim clears `$0000-$03ff` -- the state block travels under the code, and
+/// `FREQ_GEN`'s table under that, so a song carrying one starts a page higher -- and the high end
+/// is the last whose image still ends below `$d000`. Both are derived from a built image, so a
+/// player change that moves either is reflected here without a second statement of it.
+pub fn base_range(song: &Song) -> Result<(u16, u16, u32), String> {
+    base_range_in(song, &Layout::default())
+}
+
+/// `base_range` for a layout (its `base` is not read: the range is what a base may be). Under the
+/// compact layout the state sits above the image, so the high end is set by the claim's top and
+/// the low end by the code alone.
+pub fn base_range_in(song: &Song, lay: &Layout) -> Result<(u16, u16, u32), String> {
+    let l = link_in(song, &Layout { base: None, ..*lay })?;
+    let claim_top = claim_below(&l.image)?.iter().map(|&(_, _, hi)| hi as u32).fold(l.end(), u32::max);
+    let size = claim_top - EXPORT_PLAYER_ADDR as u32;
+    let top = ((IO_BASE - size) & !0xff) as u16;
+    // How far under the code the claim reaches at the default base, which is what it reaches at
+    // any base: the regions are orged off the code's own page, so the depth is a property of the
+    // set of code paths and not of the address.
+    let depth = EXPORT_PLAYER_ADDR as u32 - claim_floor(&l)?;
+    let lo = (LOWEST_CLAIM + depth) as u16;
+    if lo > top {
+        return Err(format!("no page holds this song: {size} bytes and {depth} below wants \
+                            ${lo:04x}..$cfff"));
+    }
+    Ok((lo, top, ((top - lo) >> 8) as u32 + 1))
+}
+
+/// What `choose_base` measured, and at which base. The win is reported against the same
+/// instrument that chose, so the two numbers are comparable by construction.
+pub struct Chosen {
+    pub base: u16,
+    pub peak: u32,
+    pub mean: f64,
+    pub default_peak: u32,
+    pub default_mean: f64,
+}
+
+/// Prescreen depth: enough ticks (~65 at speed 6) that every frame class recurs and the ranking is
+/// stable; the finalists are re-measured at `CHOOSE_FRAMES`, a minute of PAL frames, so the
+/// chooser optimises a whole song's worth of them.
+const CHOOSE_PRESCREEN: u32 = 400;
+const CHOOSE_FRAMES: u32 = 3000;
+const CHOOSE_KEEP: usize = 8;
+
+/// Cycles per frame of one image, played from `init`; `calls` play
+/// calls make a frame (a multispeed song's rate, 1 otherwise).
+fn score(im: &Image3, frames: u32, calls: u32) -> Result<(u32, f64), String> {
+    let mut bus = crate::cpu6502::Bus::new();
+    let mut cpu = crate::cpu6502::Cpu::default();
+    bus.ram.copy_from_slice(&im.ram);
+    let init = im.sym("init").ok_or("player3 has no `init`")?;
+    let play = im.sym("play").ok_or("player3 has no `play`")?;
+    cpu.run_call(&mut bus, init);
+    let (mut peak, mut total) = (0u32, 0u64);
+    for _ in 0..frames {
+        let c0 = cpu.cycles;
+        for _ in 0..calls {
+            cpu.run_call(&mut bus, play);
+        }
+        let c = (cpu.cycles - c0) as u32;
+        peak = peak.max(c);
+        total += c as u64;
+    }
+    Ok((peak, total as f64 / frames as f64))
+}
+
+/// The layout lever, a lever and not the default. Within one page, the code's low byte decides
+/// which of its branches and indexed reads straddle a page seam, and nothing else does: the
+/// blob's tables re-align to the page whatever the blob's base is (`Packed::swing_off`), and the
+/// state and generated-table pages are orged off the code's page, so all three are untouched by
+/// the offset. So the whole space is the 256 offsets of `page`, swept exhaustively and scored by
+/// running each candidate -- the cost surface is threshold-shaped (a routine crosses a seam or it
+/// does not) and a static scorer would re-derive what `cpu6502` already models exactly.
+///
+/// On player3 it is worth little, a few cycles of peak and mean, because its tables do not move
+/// with its base. It is an option on the export page, not something the default needs -- and
+/// the default stays the preview's own base, so an export left alone is still the bytes the
+/// composer heard.
+///
+/// Deterministic by construction (the emulation and the assembler are), ties broken toward the
+/// smallest offset so an indifferent song keeps its page's own start.
+pub fn choose_base(song: &Song, page: Option<u16>) -> Result<Chosen, String> {
+    let page = page.unwrap_or(EXPORT_PLAYER_ADDR) & 0xff00;
+    let mut scored: Vec<(u32, f64, u16)> = Vec::new();
+    for k in 0u16..256 {
+        // A base the placement rules refuse is skipped, not propagated: at the top of the range
+        // the last offsets push the image past $d000, which is a statement about the page and not
+        // about the candidate. Every other error still stops the sweep -- 256 candidates each
+        // swallowing a real packer failure would report a broken song as "no base fits".
+        match link(song, page + k) {
+            Ok(l) => scored.push({ let (p, m) = score(&l.image, CHOOSE_PRESCREEN, 1)?; (p, m, k) }),
+            Err(e) if e.contains("past the I/O page") || e.contains("$0000-$03ff") => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    if scored.is_empty() {
+        return Err(format!("no offset of ${page:04x} holds this song"));
+    }
+    scored.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)).then(a.2.cmp(&b.2)));
+    // The baseline is the lowest offset that scored -- the page's own start wherever it is
+    // available, and the next one up when the placement rules ruled it out. Naming it that way
+    // rather than pinning it to 0 is what keeps the reported win honest on a song at the top.
+    let base_k = scored.iter().map(|&(_, _, k)| k).min().unwrap();
+    let mut finalists: Vec<u16> = scored.iter().take(CHOOSE_KEEP).map(|&(_, _, k)| k).collect();
+    if !finalists.contains(&base_k) {
+        finalists.push(base_k);          // the status quo is always re-measured, so the win is real
+    }
+    let mut finals: Vec<(u32, f64, u16)> = Vec::new();
+    for k in finalists {
+        let l = link(song, page + k)?;
+        let (p, m) = score(&l.image, CHOOSE_FRAMES, 1)?;
+        finals.push((p, m, k));
+    }
+    let (default_peak, default_mean) = finals.iter().find(|&&(_, _, k)| k == base_k)
+        .map(|&(p, m, _)| (p, m))
+        .ok_or("the baseline offset scored in the prescreen but not at full length")?;
+    finals.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)).then(a.2.cmp(&b.2)));
+    let (peak, mean, k) = finals[0];
+    Ok(Chosen { base: page + k, peak, mean, default_peak, default_mean })
+}
+
+/// The pages a relocating sidplayer may use: from just past the image up to $cfff. It stops at
+/// $d0 because libsidplayfp rejects a range whose first or last page falls in $0000-$03ff,
+/// $a000-$bfff or $d000-$ffff (`Bad reloc data`, and the tune does not load), and our own loaders
+/// ignore both bytes, so nothing downstream can see a wrong one.
+fn reloc_range(claim_end: u32) -> Result<(u8, u8), String> {
+    if claim_end > 0xd000 {
+        return Err(format!("the image ends at ${claim_end:04x}, past always-visible RAM"));
+    }
+    let start = ((claim_end + 0xff) >> 8) as u8;
+    let len = 0xd0u8.saturating_sub(start);
+    if len == 0 {
+        return Ok((0, 0));
+    }
+    let end = start as u16 + len as u16 - 1;
+    let forbidden = |p: u16| p < 0x04 || (0xa0..=0xbf).contains(&p) || p >= 0xd0;
+    if forbidden(start as u16) || forbidden(end) {
+        return Err(format!(
+            "relocation range ${start:02x}00-${end:02x}ff is one libsidplayfp rejects \
+             (it must avoid $0000-$03ff, $a000-$bfff and $d000-$ffff at both ends)"
+        ));
+    }
+    Ok((start, len))
+}
+
+// A 0x7C-byte PSID v2 header (all multi-byte fields big-endian). loadAddress 0 => the emulator
+// takes the load address from the first two bytes of the data (our LOAD_ADDR word).
+fn psid_header(init: u16, play: u16, start_page: u8, page_len: u8, title: &str, author: &str,
+               released: &str, sid_model: u8) -> Vec<u8> {
+    fn field32(s: &str) -> [u8; 32] {
+        let mut f = [0u8; 32];
+        for (i, b) in s.bytes().take(31).enumerate() {
+            f[i] = b;
+        }
+        f
+    }
+    let mut h = Vec::with_capacity(0x7c);
+    h.extend_from_slice(b"PSID");
+    h.extend_from_slice(&2u16.to_be_bytes()); // version
+    h.extend_from_slice(&0x7cu16.to_be_bytes()); // dataOffset
+    h.extend_from_slice(&0u16.to_be_bytes()); // loadAddress (0 = from data)
+    h.extend_from_slice(&init.to_be_bytes());
+    h.extend_from_slice(&play.to_be_bytes());
+    h.extend_from_slice(&1u16.to_be_bytes()); // songs
+    h.extend_from_slice(&1u16.to_be_bytes()); // startSong
+    h.extend_from_slice(&0u32.to_be_bytes()); // speed (0 = vsync)
+    h.extend_from_slice(&field32(title));
+    h.extend_from_slice(&field32(author));
+    h.extend_from_slice(&field32(released));
+    // flags: bit2 = PAL clock; bits4-5 = SID model, from the song's own setting (params.sid_model,
+    // 1 = 6581 / 2 = 8580, defaulting to 8580). The preview
+    // emulates the same chip, so what the editor plays and what a player picks up agree. Without
+    // the model bits at all sidplayfp guesses 6581 (muddy bass).
+    h.extend_from_slice(&(0x0004u16 | ((sid_model as u16 & 3) << 4)).to_be_bytes());
+    h.extend_from_slice(&[start_page, page_len, 0, 0]); // relocStartPage, relocPages, 2nd/3rd SID
+    debug_assert_eq!(h.len(), 0x7c);
+    h
+}
+
+pub fn build_sid(song: &Song, title: &str, author: &str, base: Option<u16>, zp: Option<u8>)
+    -> Result<Vec<u8>, String> {
+    build_sid_in(song, title, author, &Layout { base, zp, ..Layout::default() })
+}
+
+/// `build_sid`, laid out as `lay` asks.
+pub fn build_sid_in(song: &Song, title: &str, author: &str, lay: &Layout) -> Result<Vec<u8>, String> {
+    build_sid_full(song, title, author, RELEASED, lay)
+}
+
+/// What the PSID's `released` field says where the song's export settings leave it empty.
+pub const RELEASED: &str = "2026";
+
+/// The song's own export (`song::ExportSettings`, saved with it): its PSID text and its layout.
+/// An empty title is `file_title`, the exported file's name. An empty author stays empty: a
+/// composer who writes nothing there wants nothing there.
+pub fn build_sid_for(song: &Song, file_title: &str) -> Result<Vec<u8>, String> {
+    let e = &song.export;
+    let or = |s: &'_ str, d: &'_ str| -> String { if s.trim().is_empty() { d.to_string() } else { s.to_string() } };
+    build_sid_full(song, &or(&e.title, file_title), e.author.trim(), &or(&e.released, RELEASED), &Layout::from(e))
+}
+
+/// What an export under `lay` delivers, for the export page: the block(s) the song claims and
+/// their sizes, from a real link (the first pads; a search moves it by its few bytes at most).
+pub fn delivered(song: &Song, lay: &Layout) -> Result<String, String> {
+    let l = link_in(song, &Layout { search: None, ..*lay })?;
+    let (lo, end) = (l.image.player_addr as u32, l.end());
+    let state = claim_below(&l.image)?;
+    let top = state.iter().map(|&(_, _, hi)| hi as u32).fold(end, u32::max);
+    let low = state.iter().map(|&(_, a, _)| a as u32).fold(lo, u32::min);
+    Ok(if low >= lo {
+        format!("About {} bytes, one block: ${lo:04x}-${:04x}, the player's working memory included.", top - lo, top - 1)
+    } else {
+        let below: u32 = state.iter().map(|&(_, a, b)| (b - a) as u32).sum();
+        format!("About {} bytes of file at ${lo:04x}-${:04x}, and {below} of working memory the player claims below it, from ${low:04x}.",
+                end - lo, end - 1)
+    })
+}
+
+fn build_sid_full(song: &Song, title: &str, author: &str, released: &str, lay: &Layout) -> Result<Vec<u8>, String> {
+    sid_linked(song, title, author, released, lay).map(|s| s.0)
+}
+
+/// The song's own .sid, as `build_sid_for` makes it, and the manifest of the image inside it. One
+/// link makes both: another would search the compact layout again, and the manifest has to name
+/// the addresses of the bytes the .sid holds.
+pub fn build_sid_manifest_for(song: &Song, file_title: &str) -> Result<(Vec<u8>, String), String> {
+    let e = &song.export;
+    let or = |s: &'_ str, d: &'_ str| -> String { if s.trim().is_empty() { d.to_string() } else { s.to_string() } };
+    let (sid, l, stub) = sid_linked(song, &or(&e.title, file_title), e.author.trim(), &or(&e.released, RELEASED), &Layout::from(e))?;
+    let m = manifest(song, &l, stub)?;
+    Ok((sid, serde_json::to_string_pretty(&m).unwrap()))
+}
+
+/// What File > Export writes for a .sid: the song's own .sid at `path`, and with `manifest` the
+/// manifest beside it, named as the .sid with `.json` after.
+pub fn write_sid(song: &Song, path: &std::path::Path, file_title: &str, manifest: bool) -> Result<(), String> {
+    let (sid, m) = build_sid_manifest_for(song, file_title)?;
+    std::fs::write(path, &sid).map_err(|e| e.to_string())?;
+    if manifest {
+        let mut p = path.as_os_str().to_owned();
+        p.push(".json");
+        std::fs::write(std::path::PathBuf::from(p), m).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+// The .sid's bytes, the link they came from, and the multispeed stub's address where the .sid
+// starts there rather than at the player's init.
+fn sid_linked(song: &Song, title: &str, author: &str, released: &str, lay: &Layout) -> Result<(Vec<u8>, Linked, Option<u16>), String> {
+    let addr = lay.base.unwrap_or(EXPORT_PLAYER_ADDR);
+    let l = link_in(song, lay)?;
+    let mut prg = l.prg.clone();
+    let (mut init, mut speed) = (l.init, 0u32);
+    // The player is called and programs no timer, so a multispeed song gets a 13-byte stub past the
+    // image that latches CIA 1 timer A with the frame divided by N and falls into init; the speed
+    // word then says CIA. The compact layout keeps its state region clear of these bytes
+    // (`CIA_STUB_LEN`).
+    if l.calls > 1 {
+        let stub = addr + (prg.len() - 2) as u16;
+        let latch = PAL_FRAME / l.calls as u32 - 1;
+        let code = [
+            0xa2, latch as u8, 0xa0, (latch >> 8) as u8, // ldx #<latch / ldy #>latch
+            0x8e, 0x04, 0xdc, 0x8c, 0x05, 0xdc, //           stx $dc04 / sty $dc05
+            0x4c, init as u8, (init >> 8) as u8, //          jmp init
+        ];
+        debug_assert_eq!(code.len(), CIA_STUB_LEN as usize);
+        prg.extend_from_slice(&code);
+        init = stub;
+        speed = u32::MAX;
+    }
+    // The free range starts above everything the song claims, not just above the image: the state
+    // region emits no bytes, and the compact layout (or `GOC_STATE`) puts it past the image, so
+    // sizing this from the image alone offers sidplayfp's driver a page the player is using -- which
+    // renders silent in sidplayfp while every emulator here plays it. With the state below the
+    // code, as it is by default, this is the image end unchanged.
+    let claim_top = (addr as u32 + (prg.len() - 2) as u32)
+        .max(l.image.sym("state_end").map_or(0, |a| a as u32));
+    let (start_page, page_len) = reloc_range(claim_top)?;
+    let mut out = psid_header(init, l.play, start_page, page_len, title, author, released, song.params.sid_model);
+    out[PSID_SPEED..PSID_SPEED + 4].copy_from_slice(&speed.to_be_bytes());
+    out.extend_from_slice(&prg);
+    let stub = (init != l.init).then_some(init);
+    Ok((out, l, stub))
+}
+
+/// The raw export for a demo or game: the same image as a plain .prg (load word first) plus its
+/// linkage manifest. No stub: an integrator calls `play` `calls_per_frame` times a frame itself.
+pub fn build_raw(song: &Song, base: Option<u16>, zp: Option<u8>) -> Result<(Vec<u8>, String), String> {
+    build_raw_in(song, &Layout { base, zp, ..Layout::default() })
+}
+
+/// `build_raw`, laid out as `lay` asks.
+pub fn build_raw_in(song: &Song, lay: &Layout) -> Result<(Vec<u8>, String), String> {
+    let l = link_in(song, lay)?;
+    let m = manifest(song, &l, None)?;
+    Ok((l.prg, serde_json::to_string_pretty(&m).unwrap()))
+}
+
+// What a demo or a game needs to drive the linked image and read the song back as it plays.
+// `stub` is a multispeed .sid's own init, which sets the timer and goes on to the player's.
+fn manifest(song: &Song, l: &Linked, stub: Option<u16>) -> Result<serde_json::Value, String> {
+    let im = &l.image;
+    let span = |a: u32, b: u32| format!("${a:04x}-${b:04x}");
+    // a multispeed .sid's stub follows the image in the file
+    let (load, end) = (im.player_addr as u32, l.end() + if stub.is_some() { CIA_STUB_LEN as u32 } else { 0 });
+    // Every region the player touches, low to high. The state block and, under FREQ_GEN, the
+    // generated table are not in the file -- init writes both -- so an integrator told only the
+    // image span is told the smaller half. `claim_below` derives them from the image's symbols.
+    let below = claim_below(im)?;
+    // A state region that follows the image (the compact layout) makes the claim one block, from
+    // the load address to the state's end: the few bytes between them -- the page-fit pad, the
+    // room a multispeed .sid's CIA stub takes -- are the layout's and are claimed with it.
+    let trailing = below[0].1 as u32 >= end;
+    let claim: Vec<String> = if trailing {
+        vec![span(load, below[0].2 as u32 - 1)]
+    } else {
+        let mut c: Vec<String> = below.iter().map(|&(_, lo, hi)| span(lo as u32, hi as u32 - 1)).collect();
+        c.push(span(load, end - 1));
+        c
+    };
+    // The zero page the assembler derived from the bytes it emitted, not the `ZP` binding's value:
+    // `asm6502::Image::zp`'s own reason for existing. `.equ` constants are not exported, so the
+    // symbol table has no `ZP` to ask.
+    let (zp_lo, zp_hi) = im.zp.ok_or("the image addresses no zero page, which player3 always does")?;
+    // The volume a demo sets: $d418's low nibble is the
+    // operand of `play.fvol`'s `ora #`, which every call writes and nothing else reads, so a byte
+    // poked there between calls is the next call's volume, for no cycle and no byte. init puts the
+    // song's own back, and a song that moves its own volume (CMD_VOL) writes it at each Volume command.
+    let vol = im.sym("play.fvol").ok_or("the image has no volume operand (`play.fvol`), which player3 always has")? + 1;
+    let ax = &im.packed.axes;
+    let moves = ax.cmd_ops.contains(&2); // a Volume command (CMD_VOL) in the song's rows
+    // the full buffered form copies the last call's registers out at the top of the next (SIDG)
+    let when = if ax.buf_writes && !ax.buf_voice { "the call after next" } else { "the next call" };
+    let manifest = serde_json::json!({
+        "player": "player3",
+        "load": format!("${load:04x}"),
+        "init": format!("${:04x}", l.init),
+        "play": format!("${:04x}", l.play),
+        "calls_per_frame": l.calls,
+        "stop": serde_json::Value::Null,
+        "image": { "span": span(load, end - 1), "bytes": end - load },
+        "blob": { "addr": format!("${:04x}", im.blob_addr), "bytes": im.blob.len() },
+        "state": { "span": span(below[0].1 as u32, below[0].2 as u32 - 1),
+                   "bytes": below[0].2 - below[0].1,
+                   "note": if trailing {
+                       "after the blob, not in the file: it travels with the load address and \
+                        every init call clears it"
+                   } else {
+                       "the page below the code, not in the file: it travels with the load \
+                        address and every init call clears it"
+                   } },
+        "claim": claim,
+        "zeropage": span(zp_lo as u32, zp_hi as u32),
+        "zeropage_bytes": zp_hi as u32 - zp_lo as u32 + 1,
+        "volume": {
+            "addr": format!("${vol:04x}"),
+            "values": "$00-$0f",
+            "song_moves_it": moves,
+            "note": format!("poke 0-15 between play calls and {when} writes it to $d418, the filter's bits \
+                             untouched; init puts the song's own volume back, and {}", if moves {
+                "this song changes its own volume too: each of its Volume commands writes this byte as it plays"
+            } else {
+                "this song never changes it, so a poke holds until the next init"
+            }),
+        },
+        "sid": "$d400-$d418",
+        "notes": [
+            "the player touches nothing outside claim + zeropage + sid",
+            "call init once, then play calls_per_frame times per frame, evenly spaced",
+            "stop = stop calling play; silence = write 0 to $d400-$d418; restart = init",
+            "the code is SELF-MODIFYING (stream cursors live in operands)",
+        ],
+    });
+    let mut manifest = manifest;
+    let m = manifest.as_object_mut().expect("a JSON object");
+    if let Some(s) = stub {
+        m.insert("sid_init".into(), serde_json::json!({
+            "addr": format!("${s:04x}"),
+            "note": "the .sid's own init: it sets CIA 1 timer A to call play calls_per_frame times a frame and \
+                     goes on to init; a demo that calls play itself calls init",
+        }));
+    }
+    // What a demo reads back as the song plays, a byte a voice: the instrument sounding, the last
+    // MARK, and the orderlist step. The state block is column-major, so a field's voices stand
+    // VSTRIDE apart.
+    let sym = |n: &str| im.sym(n).ok_or_else(|| format!("the image has no `{n}`, which player3 always has"));
+    let (snd, mark, olpos, note, gate) = (sym("v_snd")?, sym("v_mark")?, sym("v_olpos")?, sym("v_note")?, sym("v_gate")?);
+    let at = |a: u16, v: usize| format!("${:04x}", a as usize + v * crate::edpack3::VSTRIDE);
+    let idx = super::hostidx::build(&im.packed)?;
+    let voices: Vec<serde_json::Value> = (0..3).map(|v| {
+        let steps: Vec<serde_json::Value> = idx.ol[v].iter().map(|st| {
+            // the clip playing where the step starts, by its place on the voice; a gap between
+            // clips is a step of its own with none
+            let clip = song.arrangement[v].iter().position(|c| c.start <= st.t0 && st.t0 < c.start + song.played_len(c));
+            serde_json::json!({
+                "orderlist": st.next_at,
+                "tick": st.t0,
+                "ticks": st.ticks,
+                "clip": clip.map(|k| k + 1),
+                "name": clip.map(|k| song.arrangement[v][k].name.clone()),
+            })
+        }).collect();
+        serde_json::json!({
+            "voice": v + 1,
+            "instrument": at(snd, v),
+            "note": at(note, v),
+            "gate": at(gate, v),
+            "mark": at(mark, v),
+            "orderlist": at(olpos, v),
+            "steps": steps,
+            "loop_tick": idx.loop_tick[v],
+        })
+    }).collect();
+    let records: Vec<serde_json::Value> = im.packed.places.recs.iter().enumerate().map(|(r, p)| serde_json::json!({
+        "record": r,
+        "instrument": p.instr,
+        "name": song.names.get(p.instr as usize).cloned().unwrap_or_default(),
+    })).collect();
+    m.insert("voices".into(), serde_json::Value::Array(voices));
+    m.insert("records".into(), serde_json::Value::Array(records));
+    m.insert("readback".into(), serde_json::json!([
+        "each voice's bytes are read between play calls",
+        "instrument: the record the voice sounds, or sounded last; records names the song's instrument \
+         it is. Before the voice's first note it holds 0, which is record 0's value too",
+        "note: the note the voice was given, as an index into the player's frequency table (0-127); \
+         its pitch program plays relative to it",
+        "gate: $ff while the voice's note is held, $fe once it is let go",
+        "mark: the value of the voice's last MARK command; init clears it to 0",
+        "orderlist: the step the voice plays, as a steps entry's orderlist value -- through a step's last \
+         event it already holds the next step's; the steps give where each starts, in ticks from the \
+         song's start, and the clip it is, by its place on the voice; past the last step the voice \
+         goes back to loop_tick",
+    ]));
+    Ok(manifest)
+}
+
+/// What `start_probe` compared: the export's calls, and the voices that began a note in them.
+#[derive(Debug, PartialEq)]
+pub struct StartProbe {
+    pub calls: usize,
+    pub voices: usize,
+}
+
+/// The export from its start point against the editor seeking there with its loop on, call for
+/// call through two wraps: the check the start is held to. The editor's seek leads into its first tick so each voice fetches on its own frame,
+/// where the export's `init` fetches and its first call is a tick, as a song's top always is -- so the
+/// ticks are compared from each one's first, and so are each voice's registers once the export has
+/// begun a note on it (two calls on, past the note's first frame): what rang into the start is left
+/// out where the seek lets it go, and a voice's filter routing with it, since the note's own select
+/// sets that. The filter's and the volume's registers move once a frame as well -- a program a
+/// carried command started walks from each one's first call -- so each is compared frame for frame
+/// until a tick takes it over, a note seizing the filter, and tick for tick from there to the end.
+///
+/// Not `strict`, the voices and the filter's routing after the first tick go uncompared: where a
+/// pitch program carries across notes (`WAVE_ACC`, `ARP_TAB`) or a select routes the filter at a
+/// later note (`INS_ROUTE`), what played before the start reaches past the first note, and the
+/// export leaves it out. The routing the start carries in is compared whole on the first tick either
+/// way.
+pub fn start_probe(song: &Song, strict: bool) -> Result<StartProbe, String> {
+    let (a, r, b) = song.export_range().ok_or("the export takes no loop points")?;
+    let (back, end) = song.export_cut().ok_or("the export takes no loop points")?.song_loop;
+    let l = link(song, EXPORT_PLAYER_ADDR)?;
+    // two wraps, at the longest tick a swing can make
+    let n = (end + 2 * (end - back)) as usize * (song.params.speed as usize + 8) * l.calls.max(1) as usize;
+    let mut m = crate::edpack3::Preview::new(l.image)?;
+    m.init();
+    let mut ed = crate::preview_for(&crate::split_clips(song, &[a, r, b]))?;
+    ed.set_loop(Some((r, b)));
+    ed.seek(a)?;
+    // each call as (did a tick begin, the chip's registers after it), from a file of zeros
+    let run = |m: &mut crate::edpack3::Preview, n: usize| -> Vec<(bool, [u8; 25])> {
+        let mut file = [0u8; 25];
+        (0..n).map(|_| {
+            let was = m.tick();
+            m.play_call();
+            for &(_, reg, v) in &m.bus.writes {
+                if (reg as usize) < 25 {
+                    file[reg as usize] = v;
+                }
+            }
+            (m.tick() != was, file)
+        }).collect()
+    };
+    let (x, y) = (run(&mut m, n), run(&mut ed, n + 256));
+    let i0 = x.iter().position(|c| c.0).ok_or("the export never ticks")?;
+    let j0 = y.iter().position(|c| c.0).ok_or("the editor never ticks")?;
+    let d = j0.checked_sub(i0).filter(|&d| d < 256).ok_or("the export's first tick comes after the editor's")?;
+    let mut begun = [usize::MAX; 3];
+    let mut ticked = [false; 5];
+    for c in 0..n {
+        let ((tx, fx), (ty, fy)) = (x[c], y[c + d]);
+        if c >= i0 && tx != ty {
+            return Err(format!("call {c}: a tick {tx} on the export and {ty} on the editor"));
+        }
+        for v in 0..3 {
+            if begun[v] == usize::MAX && fx[4 + 7 * v] & 1 != 0 {
+                begun[v] = c + 2;
+            }
+            if strict && c >= begun[v] && fx[7 * v..7 * v + 7] != fy[7 * v..7 * v + 7] {
+                return Err(format!("call {c}: voice {v} {:02x?} on the export, {:02x?} on the editor", &fx[7 * v..7 * v + 7], &fy[7 * v..7 * v + 7]));
+            }
+        }
+        // the routing the start carries in is whole on its first tick, before a note's select moves it
+        let routed = if c == i0 { 0x0f } else if strict { (0..3).filter(|&v| c >= begun[v]).fold(0u8, |m, v| m | 1 << v) } else { 0 };
+        let fields = |f: &[u8; 25]| [f[0x15], f[0x16], f[0x17] & 0xf0, f[0x17] & routed, f[0x18]];
+        let (xf, by_call, by_tick) = (fields(&fx), fields(&y[c].1), fields(&fy));
+        for k in 0..5 {
+            ticked[k] |= xf[k] != by_call[k];
+            if ticked[k] && xf[k] != by_tick[k] {
+                return Err(format!("call {c}: the filter and volume {:02x?} on the export, {:02x?} on the editor", &fx[0x15..], &fy[0x15..]));
+            }
+        }
+    }
+    Ok(StartProbe { calls: n, voices: begun.iter().filter(|&&s| s != usize::MAX).count() })
+}
+

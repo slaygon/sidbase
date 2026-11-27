@@ -1,0 +1,87 @@
+Icons from Lucide (https://lucide.dev) -- ISC License.
+
+    play.svg           <- lucide "play"
+    stop.svg           <- lucide "square"
+    pause.svg          <- lucide "pause"
+    loop.svg           <- lucide "repeat"
+    magnet.svg         <- lucide "magnet"
+    fit-to-screen.svg  <- lucide "maximize"
+    rows-3.svg         <- lucide "rows-3"
+    anchor.svg         <- lucide "anchor" (its ring drawn as two arcs, a <circle> being
+                          no element the icon reader takes)
+    arrow-left.svg     <- lucide "arrow-left"
+    arrow-right.svg    <- lucide "arrow-right"
+    arrow-up.svg       <- lucide "arrow-up"
+    folder-plus.svg    <- lucide "folder-plus"
+    folder.svg         <- lucide "folder"
+    file-music.svg     <- lucide "file-music" (its two notes' heads drawn as arcs)
+    piano.svg          <- lucide "piano"
+    search.svg         <- lucide "search" (its ring drawn as two arcs)
+
+ISC License, Copyright (c) for portions of Lucide are held by Cole Bemis 2013-2022
+as part of Feather (MIT). All other copyright (c) for Lucide are held by Lucide
+Contributors 2022.
+
+    signal-path.svg    <- original to SIDbase (not Lucide): two stages in a chain,
+                          drawn in the same 24x24 / stroke-2 style as the Lucide set.
+
+    frames.svg         <- original to SIDbase (not Lucide): the FRAMES view's toggle, columns
+                          under a header row, in the same 24x24 / stroke-2 style.
+
+    merge.svg          <- original to SIDbase (not Lucide): the timeline's Merge, two clips
+                          joined under two arrows pointing at each other, in the same 24x24 /
+                          stroke-2 style.
+
+    fit-x.svg          <- original to SIDbase (not Lucide): the timeline's fit across, an arrow
+    fit-y.svg             both ways between two bars -- across, and down for fit down -- in the
+                          same 24x24 / stroke-2 style.
+
+    to-start.svg       <- original to SIDbase (not Lucide): the transport's Rewind to start, a bar
+                          and a triangle pointing at it, in the same 24x24 / stroke-2 style.
+
+    clip-back.svg      <- original to SIDbase (not Lucide): the transport's clip buttons, a clip's
+    clip-next.svg         edge drawn as a bracket and an arrow onto it -- left for its start or the
+                          one before, right for its end or the one after -- in the same 24x24 /
+                          stroke-2 style.
+
+    record.svg         <- original to SIDbase (not Lucide): the transport's Record, a dot the
+                          button draws filled, in the same 24x24 style.
+
+    metronome.svg      <- original to SIDbase (not Lucide): the transport's metronome, its body and
+                          pendulum, in the same 24x24 / stroke-2 style.
+
+    chase.svg          <- original to SIDbase (not Lucide): the transport's Chase notes, a note's bar
+                          with the playhead standing in it, in the same 24x24 / stroke-2 style.
+
+    ear.svg            <- original to SIDbase (not Lucide): the clip editor's ear, which sounds the
+                          notes as they are drawn and moved, in the same 24x24 / stroke-2 style.
+
+    shadows.svg        <- original to SIDbase (not Lucide): the clip editor's shadow notes, a note's
+                          bar with another behind it, offset like its shadow, in the same 24x24 /
+                          stroke-2 style.
+
+    drums.svg          <- original to SIDbase (not Lucide): the clip editor's drum view, three hits
+                          drawn as its diamonds on two rows, in the same 24x24 / stroke-2 style.
+
+    arp.svg            <- original to SIDbase (not Lucide): the clip editor's arp notes, a note and
+                          the steps an arpeggio climbs from it, in the same 24x24 / stroke-2 style.
+
+    side-by-side.svg   <- original to SIDbase (not Lucide): the tab strip's side by side switch, two
+                          panes with the divider standing between them, in the same 24x24 /
+                          stroke-2 style.
+
+    daw.svg            <- original to SIDbase (not Lucide): the toolbar's DAW view, four clips on a
+                          timeline with the playhead standing over them, drawn filled.
+
+    sidbase.png        <- original to SIDbase: the app/window icon, SIDbase_icon.png
+                          (2048x2048, already the icon shape) scaled to 256.
+
+The splash logo is NOT here: SIDbase_TALENT_logo.png at the repo root, by TALENT of Censor
+Design, is embedded as it stands, since nothing derives from it (app.rs, the middle area with
+no tab open).
+
+    magnifying_glass.svg <- original to SIDbase: the help lens's toggle. A solid drawing, so
+                          it is filled rather than stroked (IconButton::fill).
+
+    pencil.svg         <- original to SIDbase (not Lucide): the shortcuts page's Name, a pencil
+                          with its tip down to the left, in the same 24x24 / stroke-2 style.

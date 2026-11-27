@@ -1,0 +1,30 @@
+[package]
+name = "sidcore"
+version = "0.1.0"
+edition = "2021"
+description = "SIDbase engine core: Song model + the emulated c2 player + reSIDfp/cpal audio, front-end agnostic."
+
+[dependencies]
+cpal = "0.18"
+# FLAC export. Its default features are logging, serde and a threaded encoder, none of which a
+# block-at-a-time writer wants.
+flacenc = { version = "0.5", default-features = false }
+# MIDI file export. Its default features add a rayon-parallel parser, which a file this size does
+# not want.
+midly = { version = "0.5", default-features = false, features = ["std"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+# Windows builds take cpal's host for audio interfaces' own drivers too: asio-sys builds it against
+# Steinberg's SDK (GPLv3), fetched at build time unless CPAL_ASIO_DIR names a copy, with libclang
+# (LIBCLANG_PATH).
+[target.'cfg(windows)'.dependencies]
+cpal = { version = "0.18", features = ["asio"] }
+
+[build-dependencies]
+cc = "1"
+
+# A FLAC decoder and an MD5 that are not flacenc's, to check its output against.
+[dev-dependencies]
+claxon = "0.4"
+md-5 = "0.10"

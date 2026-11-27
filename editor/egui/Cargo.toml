@@ -53,6 +53,11 @@ block2 = "0.6"
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "block2", "NSAppleEventDescriptor", "NSAppleEventManager", "NSNotification", "NSOperation", "NSString", "NSURL"] }
 objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication"] }
 
+# The icon Explorer shows for sidbase.exe, and the name Task Manager gives it, linked into the .exe
+# (build.rs). Its default feature only reads [package.metadata], which this manifest has none of.
+[target.'cfg(windows)'.build-dependencies]
+winresource = { version = "0.1", default-features = false }
+
 # egui-winit, vendored with its local changes marked SIDBASE LOCAL DIVERGENCE (editor/vendor/egui-winit,
 # VENDORED.md). Re-vendor it with every egui upgrade: cargo only warns that a patch went unused.
 # cpal the same way (editor/vendor/cpal), its ASIO clock fixed until a cpal release has the fix.

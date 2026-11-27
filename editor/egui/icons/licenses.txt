@@ -75,6 +75,8 @@ Contributors 2022.
 
     sidbase.png        <- original to SIDbase: the app/window icon, SIDbase_icon.png
                           (2048x2048, already the icon shape) scaled to 256.
+    sidbase.ico        <- original to SIDbase: the same artwork at 16 to 256, the icon Windows
+                          shows for sidbase.exe (build.rs).
 
 The splash logo is NOT here: SIDbase_TALENT_logo.png at the repo root, by TALENT of Censor
 Design, is embedded as it stands, since nothing derives from it (app.rs, the middle area with

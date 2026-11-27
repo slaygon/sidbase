@@ -35,4 +35,18 @@ fn main() {
         git(&["rev-parse", "--short=10", "HEAD"])
     });
     println!("cargo:rustc-env=SIDBASE_COMMIT={}", commit.unwrap_or_default());
+
+    // Explorer, shortcuts and a pinned taskbar button show the icon stored in the .exe; the one
+    // main.rs gives the window appears only once it runs. Task Manager and Open with name the
+    // program by its FileDescription, which would otherwise be the package's lower-case name.
+    #[cfg(windows)]
+    {
+        println!("cargo:rerun-if-changed=icons/sidbase.ico");
+        winresource::WindowsResource::new()
+            .set_icon("icons/sidbase.ico")
+            .set("FileDescription", "SIDbase")
+            .set("ProductName", "SIDbase")
+            .compile()
+            .expect("compiling the Windows resources");
+    }
 }

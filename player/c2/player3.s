@@ -103,7 +103,8 @@
 //                  and the hard restart writes HR_AD before HR_SR
 //   CMD_FXP CMD_FXRESET   GT's 8XY / "000 after 1XY-4XY" handlers (the importer's data path)
 //   CMD_RPP CMD_RPF   CMD_RPT's pulse / filter re-points: GT's 9XY / AXY off a note row
-//   FREQ_GEN       the frequency table is generated at init (FREQ_ADDR); without it the blob ships GT's table
+//   FREQ_GEN       the blob ships zeros where GT's table goes, and freq_gen, past the blob at GEN_ADDR,
+//                  generates it and goes on to init: the first call's entry, init every call after
 //   BUF_WRITES     (the Buffered writes setting) every `sta SID` lands in regbuf and play
 //                  copies the last call's 25 bytes to the chip before anything else: each register on the same
 //                  cycle every frame, one frame later (GT2's full buffering, its mt_copyregs). BUF_UP copies
@@ -187,18 +188,15 @@
 #define PLAYER_ADDR $0800      // where the code starts (the flat intermediate's one org, so
 #endif                         //   the editor and the relocation bind it instead of editing this)
 
-// The two regions below the code travel with it. At a fixed address they would sit still when an
-// export is relocated, and the export would claim two regions that did not move; at $0300/$0400
-// the state would also lie on the KERNAL vectors -- $0314/$0315 among them, zeroed by init's state
-// clear. Derived from the code's own page so both stay page-aligned however the base's low byte
-// is chosen: the state block is indexed by voice and the generated table by note, and a page seam
-// inside either costs a cycle in every one of those reads. One statement of the rule, evaluated by
-// both assemblers -- binding them from the packer as well would be a second.
+// The state region below the code travels with it. At a fixed address it would sit still when an
+// export is relocated, and the export would claim a region that did not move; at $0300/$0400 it
+// would also lie on the KERNAL vectors -- $0314/$0315 among them, zeroed by init's state clear.
+// Derived from the code's own page so it stays page-aligned however the base's low byte is
+// chosen: the state block is indexed by voice, and a page seam inside it costs a cycle in every
+// one of those reads. One statement of the rule, evaluated by both assemblers -- binding it from
+// the packer as well would be a second.
 #ifndef STATE_ADDR
 #define STATE_ADDR ((PLAYER_ADDR & $ff00) - $0100)
-#endif
-#ifndef FREQ_ADDR
-#define FREQ_ADDR  ((PLAYER_ADDR & $ff00) - $0200)   // FREQ_GEN only; the page below the state
 #endif
 
 // The code paths that gate prefix-decode tests in fetch: any $bx prefix at all, and any after an
@@ -434,11 +432,6 @@ SIDG:                       //   BUF_VOICE the filter's four go to the chip and 
                @ = @ + 25
 #endif
 state_end:
-#ifdef FREQ_GEN
-        @ = FREQ_ADDR                // FREQ_GEN: the table lives in RAM, one page, generated at init
-freq_lo: @ = @ + 128                 //   (page-aligned: `lda freq_lo,y` never crosses)
-freq_hi: @ = @ + 128
-#endif
 
         @ = PLAYER_ADDR
 // ---- init: clear the state, seed the operands the song's commands move, seat the voices ----
@@ -449,45 +442,6 @@ init:
         inx
         cpx #(state_end-state_begin)
         bne -
-#ifdef FREQ_GEN
-        // The frequency table, generated: GT2's PAL table from its top octave down, halving --
-        // exact but for the 18 notes whose low bit was rounded up in the shipped table (freq_fix,
-        // ascending, Y walking it downward beside X, parked on the leading $ff) -- and C-0 hand-
-        // set ($0117, not the halving's $0107). Once, before the pre-roll's first fetch.
-        ldx #11
-:       lda freq_seed_lo,x
-        sta freq_lo+84,x
-        lda freq_seed_hi,x
-        sta freq_hi+84,x
-        dex
-        bpl -
-        ldx #83
-        ldy #18
-.fgen:  lda freq_hi+12,x
-        lsr
-        sta freq_hi,x
-        lda freq_lo+12,x
-        ror
-        sta freq_lo,x
-        txa
-        cmp freq_fix,y
-        bne +
-        inc freq_lo,x
-        dey
-:       dex
-        bne .fgen                    // 83..1; note 0 below
-        lda #$17                     // C-0 = GT's index 0 ($0117 in the static table)
-        sta freq_lo
-        lda #$01
-        sta freq_hi
-        ldx #31                      // 96 = B-7, $ffff in GT's static table; 97..127 the clamp
-:       lda #$ff                     //   fx_3 reads, the same word (v_note is 0..127, the
-        sta freq_lo+96,x             //   table 128 entries)
-        sta freq_hi+96,x
-        dex
-        bpl -
-        lda #0                       // the stores below reuse the clear's A = 0
-#endif
 #ifdef FILTER
         sta play.fstep+1
         sta play.ftime+1
@@ -3636,11 +3590,6 @@ fxtbl_bendp:                         // CMD_BENDP: up, then down, last of all (t
         byte (fx_bendpu)&255, (fx_bendpd)&255   //   16-18 under FX_LATE, whose `and #$f7` leaves them
 #endif
 
-#ifdef FREQ_GEN
-freq_seed_lo: byte $71,$42,$89,$4f,$9b,$74,$e2,$f0,$a6,$0e,$33,$20   // notes 84..95, low bytes: gplay.c's static
-freq_seed_hi: byte $83,$8b,$93,$9c,$a5,$af,$b9,$c4,$d0,$dd,$ea,$f8   //   table, and high bytes
-freq_fix:     byte $ff,1,3,18,20,23,24,29,31,34,38,40,56,64,66,69,74,75,82   // the round-ups, ascending
-#endif
 code_end:
         if (code_end > BLOB_ADDR)
             c2_error("the player runs into the blob: code_end=$%04x BLOB_ADDR=$%04x", int(code_end), int(BLOB_ADDR));
@@ -3659,4 +3608,57 @@ code_end:
         if (((swing_end - 1) ^ swing_tabs) & $ff00)
             c2_error("swing tables cross a page: swing_tabs=$%04x swing_end=$%04x", int(swing_tabs), int(swing_end));
 blob_end:
+#ifdef FREQ_GEN
+        if (GEN_ADDR < blob_end)
+            c2_error("the frequency table's generator is not past the blob: GEN_ADDR=$%04x blob_end=$%04x", int(GEN_ADDR), int(blob_end));
+#endif
+#endif
+
+#ifdef FREQ_GEN
+// ---- freq_gen: the first call's entry. The blob ships zeros where GT's table goes, and this ----
+// builds the table there, GT2's PAL one from its top octave down, halving -- exact but for the 18
+// notes whose low bit was rounded up in the shipped table (freq_fix, ascending, Y walking it
+// downward beside X, parked on the leading $ff) -- and C-0 hand-set ($0117, not the halving's
+// $0107), then goes on to init. Past everything the player reads, so the player and the blob sit
+// where a shipped table puts them, byte for byte. A host that calls init itself after the first
+// call can take these bytes back; a layout may put them in the state, which init then clears.
+        @ = GEN_ADDR
+freq_gen:
+        ldx #11
+:       lda freq_seed_lo,x
+        sta freq_lo+84,x
+        lda freq_seed_hi,x
+        sta freq_hi+84,x
+        dex
+        bpl -
+        ldx #83
+        ldy #18
+.fgen:  lda freq_hi+12,x
+        lsr
+        sta freq_hi,x
+        lda freq_lo+12,x
+        ror
+        sta freq_lo,x
+        txa
+        cmp freq_fix,y
+        bne +
+        inc freq_lo,x
+        dey
+:       dex
+        bne .fgen                    // 83..1; note 0 below
+        lda #$17                     // C-0 = GT's index 0 ($0117 in the static table)
+        sta freq_lo
+        lda #$01
+        sta freq_hi
+        ldx #31                      // 96 = B-7, $ffff in GT's static table; 97..127 the clamp
+:       lda #$ff                     //   fx_3 reads, the same word (v_note is 0..127, the
+        sta freq_lo+96,x             //   table 128 entries)
+        sta freq_hi+96,x
+        dex
+        bpl -
+        jmp init
+freq_seed_lo: byte $71,$42,$89,$4f,$9b,$74,$e2,$f0,$a6,$0e,$33,$20   // notes 84..95, low bytes: gplay.c's static
+freq_seed_hi: byte $83,$8b,$93,$9c,$a5,$af,$b9,$c4,$d0,$dd,$ea,$f8   //   table, and high bytes
+freq_fix:     byte $ff,1,3,18,20,23,24,29,31,34,38,40,56,64,66,69,74,75,82   // the round-ups, ascending
+gen_end:
 #endif

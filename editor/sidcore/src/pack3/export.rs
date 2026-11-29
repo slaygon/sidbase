@@ -10,11 +10,16 @@
 //! boundary at or after its base, whatever that base is (`Packed::swing_off`), so table alignment
 //! is base-independent by construction.
 //!
-//! The state block and, under `FREQ_GEN`, the generated frequency table travel with it:
-//! `player3.s` orgs them off the code's own page (`STATE_ADDR`, `FREQ_ADDR`), so the claim is one
-//! contiguous span that moves as a whole. At an absolute `$0300` and `$0400` they would sit on top
-//! of the KERNAL vectors, `$0314/$0315` among them, which `init`'s state clear zeroes, and a
-//! relocated export would leave them behind.
+//! The state block travels with it: `player3.s` orgs it off the code's own page (`STATE_ADDR`), so
+//! the claim is one contiguous span that moves as a whole. At an absolute `$0300` it would sit on
+//! top of the KERNAL vectors, `$0314/$0315` among them, which `init`'s state clear zeroes, and a
+//! relocated export would leave it behind.
+//!
+//! **A generated frequency table** (`FREQ_GEN`) moves nothing either: the blob ships zeros where
+//! the table goes, and the generator past the blob -- the image's first entry, `Image3::first_init`
+//! -- fills them in and goes on to `init`. The raw image may put it in the compact layout's state,
+//! which `init` then clears; a `.sid` calls its header's init every time, so there it lies past the
+//! state (`Layout::for_sid`).
 //!
 //! What a base can get wrong is placement, and both ways are refused with the addresses in them:
 //! an image whose tail runs into the I/O page, and one whose claim reaches down into `$0000-$03ff`
@@ -45,9 +50,13 @@ const PAL_FRAME: u32 = crate::PAL_FRAME as u32;
 const PSID_SPEED: usize = 0x12;
 
 pub struct Linked {
-    /// The load word, then the player, its gap and the blob: `Image3::ram` over the image.
+    /// The load word, then the player, its gap, the blob and a generated table's generator:
+    /// `Image3::ram` over the image.
     pub prg: Vec<u8>,
+    /// The first call's entry (`Image3::first_init`)...
     pub init: u16,
+    /// ...and every call's after it: `init` itself.
+    pub subsequent_init: u16,
     pub play: u16,
     /// Calls to `play` per frame, the header's MULTI byte.
     pub calls: u8,
@@ -80,11 +89,17 @@ pub struct Layout {
     /// `None` takes the first. The compact layout's cycle cost is where its pads land, and a
     /// search of 16 bytes takes back most of it for a few bytes of padding.
     pub search: Option<u16>,
+    /// The image goes in a `.sid`, whose header's init is the first call's entry and is called
+    /// again for a restart. Under `compact` a generated table's generator then lies past the state
+    /// rather than in it, since `init` clears the state.
+    pub for_sid: bool,
 }
 
+/// The song's own export settings, which are a `.sid`'s: the editor writes one.
 impl From<&crate::song::ExportSettings> for Layout {
     fn from(e: &crate::song::ExportSettings) -> Layout {
-        Layout { base: e.base, zp: e.zp, compact: e.compact, search: (e.compact && e.search > 0).then_some(e.search) }
+        Layout { base: e.base, zp: e.zp, compact: e.compact, search: (e.compact && e.search > 0).then_some(e.search),
+                 for_sid: true }
     }
 }
 
@@ -94,21 +109,17 @@ impl From<&crate::song::ExportSettings> for Layout {
 /// would run zeroes.
 const CIA_STUB_LEN: u16 = 13;
 
-/// What the player claims outside the file: the state block, and under `FREQ_GEN` the table `init`
-/// generates. Neither is in the file -- `init` writes both -- so an integrator handed only the
-/// image span is handed the smaller half. Each span is [lo, hi): `state_end` is the label past the
-/// last state byte, and the table is two 128-byte halves from `freq_lo`.
+/// What the player claims besides the image's own bytes: the state block, which `init` writes. The
+/// raw image does not carry it (a `.sid` does, as zeros: `sid_span`), so an integrator handed only
+/// the image span is handed the smaller half. The span is [lo, hi): `state_end` is the label past
+/// the last state byte.
 ///
 /// Derived from the image's own symbols and never restated: a second statement of an address is
-/// how a claim drifts from what the player actually touches. `player3.s` computes both off the
-/// code's page unless the layout binds them, and either way the symbols are where they went.
+/// how a claim drifts from what the player actually touches. `player3.s` computes it off the
+/// code's page unless the layout binds it, and either way the symbols are where it went.
 pub fn claim_below(im: &Image3) -> Result<Vec<(&'static str, u16, u16)>, String> {
     let sym = |n: &str| im.sym(n).ok_or_else(|| format!("player3 has no `{n}`"));
-    let mut v = vec![("state", sym("state_begin")?, sym("state_end")?)];
-    if im.packed.freq_gen {
-        v.push(("frequency table", sym("freq_lo")?, sym("freq_lo")? + 256));
-    }
-    Ok(v)
+    Ok(vec![("state", sym("state_begin")?, sym("state_end")?)])
 }
 
 /// The lowest address a song's claim reaches at its base: the bottom of `claim_below`, or the code
@@ -177,18 +188,16 @@ fn next_pad(at0: &[(String, u16)], err: &str, pad: u16) -> u16 {
 /// assembler, whose `.assert`s are the rule's one statement) and the swing tables share one (the
 /// blob pad, which is arithmetic). Then the state region goes after the blob -- past the room a
 /// multispeed `.sid`'s CIA stub needs -- and inside one page, because an indexed read pays a
-/// cycle where `base + X` crosses a page and the default layout's state never does.
+/// cycle where `base + X` crosses a page and the default layout's state never does. A generated
+/// table's generator goes in the state, which `init` clears once it has run, or past it for a
+/// `.sid` (`for_sid`), whose init runs it every call: either way nothing the player reads moves.
 ///
 /// With a `budget` the pads are searched past the first that link, `choose_base`'s way: every
 /// (CMD_PAD, blob pad) within that many bytes of the first fit is played `CHOOSE_PRESCREEN` frames,
 /// the best `CHOOSE_KEEP` and the first fit are re-played `CHOOSE_FRAMES`, and the lowest peak wins,
 /// then the mean, then the bytes -- so a search never reads worse than none. The candidates run
 /// with the state where the default layout has it: its place is cycle-neutral inside one page.
-fn compact(song: &Song, o: &mut Opts, player_addr: u16, budget: Option<u16>) -> Result<Image3, String> {
-    if o.freq_gen {
-        return Err("the compact layout with a generated frequency table is not built: the table \
-                    wants a page of its own, and no song has asked for the pair".into());
-    }
+fn compact(song: &Song, o: &mut Opts, player_addr: u16, budget: Option<u16>, for_sid: bool) -> Result<Image3, String> {
     o.pad_trim = true;
     let page_law = |e: &str| e.contains("assertion failed") && (e.contains("cross a page") || e.contains("fx_none's page"));
     // The smallest pad is still the assembler's to grant -- every candidate is a real build --
@@ -276,6 +285,9 @@ fn compact(song: &Song, o: &mut Opts, player_addr: u16, budget: Option<u16>) -> 
         return Err(format!("the compact layout puts the state at ${at:04x}, past the I/O page at $d000"));
     }
     o.state_addr = Some(at as u16);
+    if o.freq_gen {
+        o.gen_addr = Some((if for_sid { at + size } else { at }) as u16);
+    }
     blob_after_code(song, o, player_addr, &first, pad)
 }
 
@@ -340,7 +352,7 @@ pub fn link_in(song: &Song, lay: &Layout) -> Result<Linked, String> {
     // Every candidate below rates the song's bend lines by one measurement of them.
     image::measure_into(song, &mut o, player_addr)?;
     let image = if lay.compact {
-        compact(song, &mut o, player_addr, lay.search)?
+        compact(song, &mut o, player_addr, lay.search, lay.for_sid)?
     } else if std::env::var_os("GOC_COMPACT").is_some() {
         let pad: u16 = std::env::var("GOC_BLOB_PAD").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
         let first = image::build(song, &o, player_addr)?;
@@ -349,12 +361,12 @@ pub fn link_in(song: &Song, lay: &Layout) -> Result<Linked, String> {
         image::build(song, &o, player_addr)?
     };
     let sym = |n: &str| image.sym(n).ok_or_else(|| format!("player3 has no `{n}`"));
-    let (init, play) = (sym("init")?, sym("play")?);
-    let end = image.blob_addr as usize + image.blob.len();
+    let (first, init, play) = (image.first_init()?, sym("init")?, sym("play")?);
+    let end = image.end() as usize;
     let mut prg = player_addr.to_le_bytes().to_vec();
     prg.extend_from_slice(&image.ram[player_addr as usize..end]);
     let calls = image.packed.multi.max(1);
-    let l = Linked { prg, init, play, calls, image };
+    let l = Linked { prg, init: first, subsequent_init: init, play, calls, image };
     // The two ways a base can be wrong, each refused with the addresses in it -- a base is a
     // caller's argument, and "it assembled" is not "it plays". An image whose tail crosses $d000
     // writes over the SID it is driving; one whose claim reaches under $0400 puts the state block
@@ -379,11 +391,11 @@ pub fn link_in(song: &Song, lay: &Layout) -> Result<Linked, String> {
 }
 
 /// The lowest page an export fits at, and the highest, with the count between them. The low end is
-/// the first page whose claim clears `$0000-$03ff` -- the state block travels under the code, and
-/// `FREQ_GEN`'s table under that, so a song carrying one starts a page higher -- and the high end
-/// is the last whose image still ends below `$d000`. Both are derived from a built image, so a
-/// player change that moves either is reflected here without a second statement of it. It is the
-/// image's range: a `.sid` also refuses the bases in it whose claim reaches into `$a000-$bfff`.
+/// the first page whose claim clears `$0000-$03ff` -- the state block travels under the code -- and
+/// the high end is the last whose image still ends below `$d000`. Both are derived from a built
+/// image, so a player change that moves either is reflected here without a second statement of it.
+/// It is the image's range: a `.sid` also refuses the bases in it whose claim reaches into
+/// `$a000-$bfff`.
 pub fn base_range(song: &Song) -> Result<(u16, u16, u32), String> {
     base_range_in(song, &Layout::default())
 }
@@ -425,13 +437,13 @@ const CHOOSE_PRESCREEN: u32 = 400;
 const CHOOSE_FRAMES: u32 = 3000;
 const CHOOSE_KEEP: usize = 8;
 
-/// Cycles per frame of one image, played from `init`; `calls` play
+/// Cycles per frame of one image, played from its first call; `calls` play
 /// calls make a frame (a multispeed song's rate, 1 otherwise).
 fn score(im: &Image3, frames: u32, calls: u32) -> Result<(u32, f64), String> {
     let mut bus = crate::cpu6502::Bus::new();
     let mut cpu = crate::cpu6502::Cpu::default();
     bus.ram.copy_from_slice(&im.ram);
-    let init = im.sym("init").ok_or("player3 has no `init`")?;
+    let init = im.first_init()?;
     let play = im.sym("play").ok_or("player3 has no `play`")?;
     cpu.run_call(&mut bus, init);
     let (mut peak, mut total) = (0u32, 0u64);
@@ -450,9 +462,9 @@ fn score(im: &Image3, frames: u32, calls: u32) -> Result<(u32, f64), String> {
 /// The layout lever, a lever and not the default. Within one page, the code's low byte decides
 /// which of its branches and indexed reads straddle a page seam, and nothing else does: the
 /// blob's tables re-align to the page whatever the blob's base is (`Packed::swing_off`), and the
-/// state and generated-table pages are orged off the code's page, so all three are untouched by
-/// the offset. So the whole space is the 256 offsets of `page`, swept exhaustively and scored by
-/// running each candidate -- the cost surface is threshold-shaped (a routine crosses a seam or it
+/// state page is orged off the code's page, so both are untouched by the offset. So the whole space
+/// is the 256 offsets of `page`, swept exhaustively and scored by running each candidate -- the
+/// cost surface is threshold-shaped (a routine crosses a seam or it
 /// does not) and a static scorer would re-derive what `cpu6502` already models exactly.
 ///
 /// On player3 it is worth little, a few cycles of peak and mean, because its tables do not move
@@ -612,7 +624,7 @@ pub fn build_sid_for(song: &Song, file_title: &str) -> Result<Vec<u8>, String> {
 /// What a `.sid` under `lay` delivers, for the export page: the block it loads over and its size,
 /// from a real link (the first pads; a search moves it by its few bytes at most).
 pub fn delivered(song: &Song, lay: &Layout) -> Result<String, String> {
-    let (lo, hi) = sid_span(&link_in(song, &Layout { search: None, ..*lay })?)?;
+    let (lo, hi) = sid_span(&link_in(song, &Layout { search: None, for_sid: true, ..*lay })?, lay.compact)?;
     Ok(format!("About {} bytes, one block: ${lo:04x}-${:04x}, the player's working memory included.", hi - lo, hi - 1))
 }
 
@@ -651,18 +663,19 @@ pub fn write_sid(song: &Song, path: &std::path::Path, file_title: &str, manifest
 }
 
 /// What a `.sid` of `l` loads over, [lo, hi): everything the player claims, as one block -- the
-/// code, the blob, a multispeed song's CIA stub and the player's working memory, which `init`
+/// code, the blob, a generated table's generator, a multispeed song's CIA stub (`cia_stub`, whose
+/// place under `compact` is the reason for that flag) and the player's working memory, which `init`
 /// clears on every call and so goes in as zeros. A tool that keeps a tune's load range clear, to
 /// place its own code or a relocating driver, then keeps the player's memory clear too.
 ///
 /// The block keeps clear of `$a000-$bfff`: a PSID whose code is below `$a000` plays with BASIC's
 /// ROM there, and every loader here is RAM throughout, so nothing else would see a claim reaching
 /// in. The raw image is not held to it, for a demo that switches the ROM out.
-fn sid_span(l: &Linked) -> Result<(u32, u32), String> {
+fn sid_span(l: &Linked, compact: bool) -> Result<(u32, u32), String> {
     let addr = l.image.player_addr as u32;
     let lo = claim_floor(l)?;
-    let stub = if l.calls > 1 { CIA_STUB_LEN as u32 } else { 0 };
-    let hi = claim_below(&l.image)?.iter().map(|&(_, _, hi)| hi as u32).fold(l.end() + stub, u32::max);
+    let stub_end = cia_stub(l, compact).map_or(0, |s| s + CIA_STUB_LEN as u32);
+    let hi = claim_below(&l.image)?.iter().map(|&(_, _, hi)| hi as u32).fold(l.end().max(stub_end), u32::max);
     if hi > IO_BASE {
         return Err(format!("the export at ${addr:04x} runs to ${:04x}, past the I/O page at $d000", hi - 1));
     }
@@ -682,20 +695,26 @@ fn sid_span(l: &Linked) -> Result<(u32, u32), String> {
     Ok((lo, hi))
 }
 
+/// Where a multispeed `.sid`'s CIA stub goes: past the image, or under the compact layout in the
+/// room it keeps for the stub straight after the blob (`CIA_STUB_LEN`), which is inside the file
+/// where a generated table's generator lies past the state. `None` at one call a frame.
+fn cia_stub(l: &Linked, compact: bool) -> Option<u32> {
+    (l.calls > 1).then(|| if compact { l.image.blob_addr as u32 + l.image.blob.len() as u32 } else { l.end() })
+}
+
 // The .sid's bytes, the link they came from, the multispeed stub's address where the .sid starts
 // there rather than at the player's init, and the span the file loads over (`sid_span`).
 fn sid_linked(song: &Song, title: &str, author: &str, released: &str, lay: &Layout) -> Result<(Vec<u8>, Linked, Option<u16>, (u32, u32)), String> {
     let addr = lay.base.unwrap_or(EXPORT_PLAYER_ADDR);
-    let l = link_in(song, lay)?;
-    let (lo, hi) = sid_span(&l)?;
+    let l = link_in(song, &Layout { for_sid: true, ..*lay })?;
+    let (lo, hi) = sid_span(&l, lay.compact)?;
     let mut prg = l.prg.clone();
     let (mut init, mut speed) = (l.init, 0u32);
-    // The player is called and programs no timer, so a multispeed song gets a 13-byte stub past the
-    // image that latches CIA 1 timer A with the frame divided by N and falls into init; the speed
-    // word then says CIA. The compact layout keeps its state region clear of these bytes
-    // (`CIA_STUB_LEN`).
-    if l.calls > 1 {
-        let stub = addr + (prg.len() - 2) as u16;
+    // The player is called and programs no timer, so a multispeed song gets a 13-byte stub
+    // (`cia_stub`) that latches CIA 1 timer A with the frame divided by N and falls into init; the
+    // speed word then says CIA.
+    if let Some(stub) = cia_stub(&l, lay.compact) {
+        let stub = stub as u16;
         let latch = PAL_FRAME / l.calls as u32 - 1;
         let code = [
             0xa2, latch as u8, 0xa0, (latch >> 8) as u8, // ldx #<latch / ldy #>latch
@@ -703,7 +722,12 @@ fn sid_linked(song: &Song, title: &str, author: &str, released: &str, lay: &Layo
             0x4c, init as u8, (init >> 8) as u8, //          jmp init
         ];
         debug_assert_eq!(code.len(), CIA_STUB_LEN as usize);
-        prg.extend_from_slice(&code);
+        let at = (stub - addr) as usize + 2;
+        prg.resize(prg.len().max(at + code.len()), 0);
+        if prg[at..at + code.len()].iter().any(|&b| b != 0) {
+            return Err(format!("the CIA stub's room at ${stub:04x} holds the image's bytes"));
+        }
+        prg[at..at + code.len()].copy_from_slice(&code);
         init = stub;
         speed = u32::MAX;
     }
@@ -741,25 +765,26 @@ fn manifest(song: &Song, l: &Linked, stub: Option<u16>, file: Option<(u32, u32)>
     let im = &l.image;
     let span = |a: u32, b: u32| format!("${a:04x}-${b:04x}");
     let (load, end) = file.unwrap_or((im.player_addr as u32, l.end()));
-    // Every region the player touches, low to high. In the raw image the state block and, under
-    // FREQ_GEN, the generated table are not in the file -- init writes both -- so an integrator
-    // told only the image span is told the smaller half. `claim_below` derives them from the
-    // image's symbols.
+    // Every region the player touches, low to high. In the raw image the state block is not in the
+    // file, or holds only a generator the compact layout puts there -- init clears it -- so an
+    // integrator told only the image span is told the smaller half. `claim_below` derives it from
+    // the image's symbols.
     let below = claim_below(im)?;
-    // A state region that follows the image (the compact layout) makes the claim one block, from
-    // the load address to the state's end: the few bytes between them -- the page-fit pad, the
-    // room a multispeed .sid's CIA stub takes -- are the layout's and are claimed with it. A .sid's
-    // file is its whole claim.
-    let trailing = below[0].1 as u32 >= end;
+    let (state_lo, state_hi) = (below[0].1 as u32, below[0].2 as u32);
+    // A state region above the code (the compact layout) makes the claim one block, from the load
+    // address to whichever ends last, the state or the image: the few bytes between the blob and
+    // the state -- the page-fit pad, the room a multispeed .sid's CIA stub takes -- are the
+    // layout's and are claimed with it. A .sid's file is its whole claim.
+    let above = state_lo >= load;
     let claim: Vec<String> = if file.is_some() {
         vec![span(load, end - 1)]
-    } else if trailing {
-        vec![span(load, below[0].2 as u32 - 1)]
+    } else if above {
+        vec![span(load, state_hi.max(end) - 1)]
     } else {
-        let mut c: Vec<String> = below.iter().map(|&(_, lo, hi)| span(lo as u32, hi as u32 - 1)).collect();
-        c.push(span(load, end - 1));
-        c
+        vec![span(state_lo, state_hi - 1), span(load, end - 1)]
     };
+    let generator = im.sym("freq_gen").zip(im.sym("gen_end")).filter(|_| im.packed.freq_gen);
+    let gen_in_state = generator.is_some_and(|(g, _)| (state_lo..state_hi).contains(&(g as u32)));
     // The zero page the assembler derived from the bytes it emitted, not the `ZP` binding's value:
     // `asm6502::Image::zp`'s own reason for existing. `.equ` constants are not exported, so the
     // symbol table has no `ZP` to ask.
@@ -782,16 +807,19 @@ fn manifest(song: &Song, l: &Linked, stub: Option<u16>, file: Option<(u32, u32)>
         "stop": serde_json::Value::Null,
         "image": { "span": span(load, end - 1), "bytes": end - load },
         "blob": { "addr": format!("${:04x}", im.blob_addr), "bytes": im.blob.len() },
-        "state": { "span": span(below[0].1 as u32, below[0].2 as u32 - 1),
-                   "bytes": below[0].2 - below[0].1,
+        "state": { "span": span(state_lo, state_hi - 1),
+                   "bytes": state_hi - state_lo,
                    "note": if file.is_some() {
                        "in the file, as zeros: every init call clears it"
-                   } else if trailing {
-                       "after the blob, not in the file: it travels with the load address and \
-                        every init call clears it"
-                   } else {
+                   } else if !above {
                        "the page below the code, not in the file: it travels with the load \
                         address and every init call clears it"
+                   } else if gen_in_state {
+                       "after the blob: the frequency table's generator ships in it, and every \
+                        init call clears it"
+                   } else {
+                       "after the blob, not in the file: it travels with the load address and \
+                        every init call clears it"
                    } },
         "claim": claim,
         "zeropage": span(zp_lo as u32, zp_hi as u32),
@@ -811,12 +839,32 @@ fn manifest(song: &Song, l: &Linked, stub: Option<u16>, file: Option<(u32, u32)>
         "notes": [
             "the player touches nothing outside claim + zeropage + sid",
             "call init once, then play calls_per_frame times per frame, evenly spaced",
-            "stop = stop calling play; silence = write 0 to $d400-$d418; restart = init",
+            if generator.is_some() {
+                "stop = stop calling play; silence = write 0 to $d400-$d418; restart = subsequent_init"
+            } else {
+                "stop = stop calling play; silence = write 0 to $d400-$d418; restart = init"
+            },
             "the code is SELF-MODIFYING (stream cursors live in operands)",
         ],
     });
     let mut manifest = manifest;
     let m = manifest.as_object_mut().expect("a JSON object");
+    if let Some((g, e)) = generator {
+        m.insert("subsequent_init".into(), serde_json::json!(format!("${:04x}", l.subsequent_init)));
+        m.insert("generator".into(), serde_json::json!({
+            "span": span(g as u32, e as u32 - 1),
+            "bytes": e - g,
+            "note": if gen_in_state {
+                "init's first call: it fills in the frequency table, which the blob ships as zeros, and \
+                 goes on to subsequent_init, which clears it with the state -- so every call after the \
+                 first is to subsequent_init"
+            } else {
+                "init's first call: it fills in the frequency table, which the blob ships as zeros, and \
+                 goes on to subsequent_init. Once it has run these bytes are free, as long as every \
+                 call after the first is to subsequent_init"
+            },
+        }));
+    }
     if let Some(s) = stub {
         m.insert("sid_init".into(), serde_json::json!({
             "addr": format!("${s:04x}"),

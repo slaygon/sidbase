@@ -68,11 +68,16 @@ exports.
 
 ### Generate the frequency table
 
-The player builds the note table when the song starts instead of the file holding it, for a few
-thousand cycles once. The 256-byte table goes and 116 bytes of code that build it come in, so the
-song is 140 bytes smaller. Crunched for a demo or a game, it is about 70 bytes smaller: the notes in
-the table and the code both pack hardly at all, but 64 of the table's bytes are all `$ff` and pack to
-almost nothing.
+The file holds zeros where the note table goes, and 117 bytes of code after the song build the
+table there when the song starts, for a few thousand cycles. Nothing else moves, so the song plays
+on the same cycles as with the table.
+
+The code makes the file 117 bytes bigger. Crunched for a demo or a game it is about 60 bytes
+smaller, as the zeros pack to almost nothing and the code, like the notes it replaces, hardly at
+all.
+
+Once the song has started, the code's bytes are free for other use, as long as every later start
+goes to the address the manifest gives as `subsequent_init`.
 
 The table it builds is GoatTracker's as it is, so a song on SidFactory2's (**Frequency table**, in
 Song settings) or a tuned one (**Tuning**, under it) is refused rather than exported in the wrong

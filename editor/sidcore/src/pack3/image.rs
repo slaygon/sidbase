@@ -51,6 +51,20 @@ impl Image3 {
     pub fn sym(&self, name: &str) -> Option<u16> {
         self.sym.get(name).copied()
     }
+
+    /// Where a fresh copy of the image is called first: under `FREQ_GEN` the generator, which
+    /// fills in the table the blob ships as zeros and goes on to `init`; `init` otherwise. Every
+    /// call after the first is `init`'s.
+    pub fn first_init(&self) -> Result<u16, String> {
+        let name = if self.packed.freq_gen { "freq_gen" } else { "init" };
+        self.sym(name).ok_or_else(|| format!("the player has no `{name}`"))
+    }
+
+    /// One past the image's last byte: the blob's end, or the generator's where it lies past it.
+    pub fn end(&self) -> u16 {
+        let blob = self.blob_addr + self.blob.len() as u16;
+        self.sym("gen_end").map_or(blob, |g| g.max(blob))
+    }
 }
 
 /// Lower `song` -- climbing the packer's retry ladder, exactly as the exporter does -- and
@@ -177,10 +191,9 @@ fn measure_bends(song: &Song, o: &super::Opts, player_addr: u16) -> Result<super
 fn assemble(packed: super::Packed, player_addr: u16) -> Result<Image3, String> {
     // The blob ladder, which `build_packed` leaves to its caller: a song whose set of code paths
     // makes the player longer than the gap runs into its own blob, and is packed again one page
-    // up. Without it such a song refuses to preview -- and a checkbox reaches that: turning
-    // FREQ_GEN on adds the generator to the player, for a reason that is not the setting's and
-    // that a composer can do nothing about. A page at a time, up to a page past the biggest gap
-    // any set of code paths needs.
+    // up. Without it such a song refuses to preview, for a reason that is not the song's and that
+    // a composer can do nothing about. A page at a time, up to a page past the biggest gap any set
+    // of code paths needs.
     //
     // It cannot move a song that builds at the first address: the loop is entered only by the
     // error, and the first attempt is the address given.
@@ -297,6 +310,14 @@ pub fn build_packed_over(
     }
     if base + blob.len() > 0x10000 {
         return Err(format!("the blob runs past $ffff: {} bytes at ${base:04x}", blob.len()));
+    }
+    // c2 makes this check beside the blob it includes, which the body assembled here leaves out.
+    // Worded apart from the code's own overlap, which `assemble`'s ladder answers by moving the blob.
+    if let Some(&g) = sym.get("freq_gen") {
+        if (g as usize) < base + blob.len() {
+            return Err(format!("the frequency table's generator is not past the blob: GEN_ADDR=${g:04x} blob_end=${:04x}",
+                               base + blob.len()));
+        }
     }
     ram[base..base + blob.len()].copy_from_slice(&blob);
 

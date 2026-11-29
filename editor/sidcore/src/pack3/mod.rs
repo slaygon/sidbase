@@ -325,9 +325,13 @@ pub struct Opts {
     /// (`GOC_STATE`) where the state region sits; `None` is the player's own rule, the page
     /// below the code. It emits no bytes, so this moves the export's claim and nothing else.
     pub state_addr: Option<u16>,
-    /// `--freq gen`: the frequency table is generated at init by the player (FREQ_GEN) and the
-    /// blob carries no `freq_lo/hi` sections; `ship` (the default) ships GT's table.
+    /// `--freq gen`: the blob's `freq_lo/hi` sections ship zeros and the player's `freq_gen`
+    /// generates them on the first call, then goes on to `init` (FREQ_GEN); `ship` (the default)
+    /// ships GT's table. Both put every section where the other does.
     pub freq_gen: bool,
+    /// Under `freq_gen`, where the generator sits; `None` is straight after the blob. Like
+    /// `state_addr` it moves nothing the player reads.
+    pub gen_addr: Option<u16>,
     /// `--vib-pages 1|2`: under `--glide fused` a fused curve that does not fit the vibrato pool
     /// may go to a second page (`vtab+256`, the `$b6 nn` prefix, fx 7) before it spills to the
     /// chain; 1 keeps the pool to one page.
@@ -382,7 +386,7 @@ pub struct Opts {
 impl Default for Opts {
     fn default() -> Opts {
         Opts {
-            vibpark_stop: true, adsr: Adsr::Cadaver, compat: Compat::Auto, pw_seed: true, glide_fused: false, glide_auto: false, freq_gen: false, vib_pages: 2, filt_pages: 2,
+            vibpark_stop: true, adsr: Adsr::Cadaver, compat: Compat::Auto, pw_seed: true, glide_fused: false, glide_auto: false, freq_gen: false, gen_addr: None, vib_pages: 2, filt_pages: 2,
             gstagger: false, fold: false, cut_step: 1, cmd_esc: false, clipstagger: false, low_raster: false, buffered: false, buffer_voice: false, cutoff_seed: CutoffSeed::Auto, filt_last: FiltLast::Auto, family: Family::Gt,
             blob_addr: 0x1000, zp: None, pad_trim: false, cmd_pad: 0, compact: false, state_addr: None,
             song_name: String::new(), audition: Vec::new(), live_tie: false, live_vib: None, live_arp: false,
@@ -1112,9 +1116,12 @@ pub struct Packed {
     pub swing_tabs: Vec<u8>,
     pub seqs: Vec<Vec<u8>>,
     pub ols: [Vec<u8>; 3],
+    /// The table the song plays. Under `freq_gen` the blob ships zeros in its place and the player
+    /// generates these bytes there.
     pub freq_lo: Vec<u8>,
     pub freq_hi: Vec<u8>,
     pub freq_gen: bool,
+    pub gen_addr: Option<u16>,
     pub hr_ad: u8,
     pub hr_sr: u8,
     pub firstnohr: u8,
@@ -1448,10 +1455,11 @@ impl Packed {
         for v in 0..3 {
             push(&format!("ol{v}"), nonempty(&self.ols[v]), false);
         }
-        // FREQ_GEN: the two sections are empty (offset = the next section's) and carry no label
-        // in the text form -- the player owns `freq_lo/hi` in RAM and generates them at init
-        push("freq_lo", if self.freq_gen { vec![] } else { self.freq_lo.clone() }, false);
-        push("freq_hi", if self.freq_gen { vec![] } else { self.freq_hi.clone() }, false);
+        // FREQ_GEN: zeros the size of the table, so every section after them sits where a shipped
+        // table puts it, and they crunch to almost nothing; the player's `freq_gen` fills them in
+        let gen = |t: &Vec<u8>| if self.freq_gen { vec![0; t.len()] } else { t.clone() };
+        push("freq_lo", gen(&self.freq_lo), false);
+        push("freq_hi", gen(&self.freq_hi), false);
         let (mut lo, mut hi, mut p1, mut p2) = (vec![0u8], vec![0u8], vec![0u8], vec![0u8]);
         for r in &self.cmd_rows {
             let addr = handlers.and_then(|h| h.get(&r.op).copied());
@@ -1554,7 +1562,7 @@ impl Packed {
                 f.push_str("        align 256\n");   // the binary form padded to the page too
             }
             if s.bytes.is_empty() {
-                continue;   // FREQ_GEN's freq_lo/hi: no label, the player defines them
+                continue;   // an empty section writes nothing, its label included
             }
             match s.label.as_str() {
                 "cmd_lo" | "cmd_hi" => {
@@ -1703,6 +1711,13 @@ impl Packed {
         if let Some(a) = self.state_addr {
             d.push(("STATE_ADDR".into(), format!("${a:04x}")));
         }
+        // FREQ_GEN's generator: straight after the blob unless the layout places it. player3.s has
+        // no default, since only the packer knows where the blob ends.
+        if self.freq_gen {
+            let end = self.sections(None).iter().map(|s| s.off + s.bytes.len()).max().unwrap_or(0);
+            let a = self.gen_addr.unwrap_or(self.blob_addr.wrapping_add(end as u16));
+            d.push(("GEN_ADDR".into(), format!("${a:04x}")));
+        }
         d
     }
 
@@ -1766,9 +1781,6 @@ impl Packed {
     /// c2 learns the section addresses because the blob is assembled into the image and its
     /// labels resolve; the in-process assembler is handed them, so the blob can be poked at
     /// `BLOB_ADDR` and one assembled body can serve every edit that moves no section.
-    ///
-    /// `freq_lo`/`freq_hi` are skipped under `FREQ_GEN`: the player owns them in RAM there and
-    /// declares its own labels, and a binding would collide with them.
     pub fn binds(&self, player_addr: u16) -> Result<Vec<(String, i64)>, String> {
         let num = |v: &str| -> Result<i64, String> {
             match v.strip_prefix('$') {
@@ -1784,9 +1796,6 @@ impl Packed {
             out.push(("ZP".into(), zp as i64));
         }
         for sec in self.sections(None) {
-            if self.freq_gen && (sec.label == "freq_lo" || sec.label == "freq_hi") {
-                continue;
-            }
             // a trimmed section's symbol keeps naming entry 0 of the untrimmed table, so every
             // `label,y` and `label-1,y` in the player resolves the entry it always did
             let back = goc_trim(&sec.label).map_or(0, |(start, _)| start) as i64;
@@ -4565,6 +4574,7 @@ pub fn lower_caps(song: &Song, o: &Opts, caps_out: &mut Option<Caps>) -> Result<
         freq_lo,
         freq_hi,
         freq_gen: o.freq_gen,
+        gen_addr: o.gen_addr,
         hr_ad: (p.hr_adsr >> 8) as u8,
         hr_sr: (p.hr_adsr & 0xff) as u8,
         firstnohr: firstnohr as u8,

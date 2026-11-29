@@ -436,14 +436,6 @@ SIDG:
   .res 25
 .endif
 state_end:
-.equ FREQ_ADDR ((PLAYER_ADDR & $ff00) - $0200)
-.if FREQ_GEN
-  .org FREQ_ADDR
-freq_lo:
-  .res 128
-freq_hi:
-  .res 128
-.endif
   .org PLAYER_ADDR
 init:
   lda #0
@@ -453,45 +445,6 @@ _a0:
   inx
   cpx #(state_end-state_begin)
   bne _a0
-.if FREQ_GEN
-  ldx #11
-_a1:
-  lda freq_seed_lo,x
-  sta freq_lo+84,x
-  lda freq_seed_hi,x
-  sta freq_hi+84,x
-  dex
-  bpl _a1
-  ldx #83
-  ldy #18
-init.fgen:
-  lda freq_hi+12,x
-  lsr
-  sta freq_hi,x
-  lda freq_lo+12,x
-  ror
-  sta freq_lo,x
-  txa
-  cmp freq_fix,y
-  bne _a2
-  inc freq_lo,x
-  dey
-_a2:
-  dex
-  bne init.fgen
-  lda #$17
-  sta freq_lo
-  lda #$01
-  sta freq_hi
-  ldx #31
-_a3:
-  lda #$ff
-  sta freq_lo+96,x
-  sta freq_hi+96,x
-  dex
-  bpl _a3
-  lda #0
-.endif
 .if FILTER
   sta play.fstep+1
   sta play.ftime+1
@@ -770,9 +723,9 @@ play.swld:
   iny
 play.swlen:
   cpy #2
-  bcc _a4
+  bcc _a1
   ldy #0
-_a4:
+_a1:
   sty swing_idx
 .else
 play.swld:
@@ -2165,9 +2118,9 @@ chan_tick.nobl:
   lda #5
 .if GLIDE_FUSED2
   cpy #$40
-  bcc _a5
+  bcc _a2
   lda #7
-_a5:
+_a2:
 .endif
   sta v_fx,x
   lda v_newglide,x
@@ -2317,9 +2270,9 @@ chan_tick.rc:
 .if INS_ROUTE | ARP_WALK | GOFF_LATE
   and #$3f
 .endif
-  bne _a6
+  bne _a3
   lda v_gdef,x
-_a6:
+_a3:
   sta v_gt,x
   lda ins_fx,y
   sta v_fx,x
@@ -2712,12 +2665,12 @@ c_filter.keepft:
   sta flt_rout
   pla
 .if FILTER
-  bne _a7
+  bne _a4
   sta play.fstep+1
 .if MS_FILT
   sta ms_fv
 .endif
-_a7:
+_a4:
 .endif
   rts
 .endif
@@ -3698,16 +3651,56 @@ fxtbl_bend:
 fxtbl_bendp:
   .byte (fx_bendpu)&255, (fx_bendpd)&255
 .endif
+code_end:
+.equ BLOB_ADDR $1000
+.if code_end > BLOB_ADDR
+.assert 0 "the player runs into the blob"
+.endif
 .if FREQ_GEN
+  .org GEN_ADDR
+freq_gen:
+  ldx #11
+_a5:
+  lda freq_seed_lo,x
+  sta freq_lo+84,x
+  lda freq_seed_hi,x
+  sta freq_hi+84,x
+  dex
+  bpl _a5
+  ldx #83
+  ldy #18
+freq_gen.fgen:
+  lda freq_hi+12,x
+  lsr
+  sta freq_hi,x
+  lda freq_lo+12,x
+  ror
+  sta freq_lo,x
+  txa
+  cmp freq_fix,y
+  bne _a6
+  inc freq_lo,x
+  dey
+_a6:
+  dex
+  bne freq_gen.fgen
+  lda #$17
+  sta freq_lo
+  lda #$01
+  sta freq_hi
+  ldx #31
+_a7:
+  lda #$ff
+  sta freq_lo+96,x
+  sta freq_hi+96,x
+  dex
+  bpl _a7
+  jmp init
 freq_seed_lo:
   .byte $71, $42, $89, $4f, $9b, $74, $e2, $f0, $a6, $0e, $33, $20
 freq_seed_hi:
   .byte $83, $8b, $93, $9c, $a5, $af, $b9, $c4, $d0, $dd, $ea, $f8
 freq_fix:
   .byte $ff, 1, 3, 18, 20, 23, 24, 29, 31, 34, 38, 40, 56, 64, 66, 69, 74, 75, 82
-.endif
-code_end:
-.equ BLOB_ADDR $1000
-.if code_end > BLOB_ADDR
-.assert 0 "the player runs into the blob"
+gen_end:
 .endif

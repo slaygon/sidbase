@@ -370,10 +370,11 @@ pub struct Params {
     /// `pack3::Opts` flags so `Opts::for_song` can read them, and the preview and the export pack
     /// the same way. Each 0 = off, which is what a file saved without them carries.
     ///
-    /// pack_freq_gen: generate the frequency table at init instead of shipping it (-256 B a blob,
-    /// ~0 c, once). Refused while `freq_table` selects SidFactory2's table or `tuning` moves it: the
-    /// generator makes GoatTracker's as it is, and the packer refuses with a message rather than
-    /// shipping the wrong tuning.
+    /// pack_freq_gen: ship zeros for the frequency table and generate it on the first call (+117 B
+    /// of generator past the blob, about 55 B less crunched, moving nothing the player reads).
+    /// Refused while `freq_table` selects SidFactory2's table or `tuning` moves it: the generator
+    /// makes GoatTracker's as it is, and the packer refuses with a message rather than shipping the
+    /// wrong tuning.
     #[serde(default)]
     pub pack_freq_gen: u8,
     /// Not here: `CMD_ESC`. It cannot be a packing-scheme setting -- the retry ladder raises it by

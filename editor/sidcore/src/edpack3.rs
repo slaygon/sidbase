@@ -79,6 +79,9 @@ const WALKER_SMC: [&str; 11] = ["play.fstep", "play.ftime", "play.fcut", "play.r
 /// left the player reads as address 0 and calls into the zero page.
 struct Entries {
     init: u16,
+    /// what a fresh copy of the image is called at first (`Image3::first_init`): `init`, or the
+    /// generator of a table the image ships as zeros
+    first: u16,
     play: u16,
     /// the live note: `chan_tick.plain` with the note in A and the voice in X
     plain: Option<u16>,
@@ -92,10 +95,12 @@ struct Entries {
 }
 
 impl Entries {
-    fn from(sym: &HashMap<String, u16>) -> Result<Self, String> {
+    fn from(img: &Image3) -> Result<Self, String> {
+        let sym = &img.sym;
         let need = |n: &str| sym.get(n).copied().ok_or_else(|| format!("the player has no `{n}`"));
         Ok(Entries {
             init: need("init")?,
+            first: img.first_init()?,
             play: need("play")?,
             plain: sym.get("chan_tick.plain").copied(),
             tie: sym.get("chan_tick.tie").copied(),
@@ -111,6 +116,10 @@ pub struct Preview {
     pub cpu: Cpu,
     pub img: Image3,
     ent: Entries,
+    /// No `init` has run on `bus` since it was loaded with the image, so the next one is the
+    /// image's first call (`Entries::first`). After it the generator's bytes are not the
+    /// machine's to call again: a swap leaves them behind, and a layout may put them in the state.
+    fresh: bool,
     /// The addresses the readback reads, resolved once per image.
     reads: Reads,
     /// The host index of this image, for the transport. Built with the image, because a seek must
@@ -172,12 +181,12 @@ pub struct Preview {
 
 impl Preview {
     pub fn new(img: Image3) -> Result<Self, String> {
-        let ent = Entries::from(&img.sym)?;
+        let ent = Entries::from(&img)?;
         let reads = Reads::of(&img)?;
         let mut bus = Bus::new();
         bus.ram.copy_from_slice(&img.ram);
         let idx = hostidx::build(&img.packed)?;
-        Ok(Preview { bus, cpu: Cpu::default(), img, ent, reads, idx, tick: 0, loop_range: None,
+        Ok(Preview { bus, cpu: Cpu::default(), img, ent, fresh: true, reads, idx, tick: 0, loop_range: None,
                      loop_stop: false, stop_due: false, ended: false, primed: 0, mask: 7, pre: Snap::default(), heard: Snap::default(),
                      pre_play: Snap::default(), parked: [0; 3], regs: [0; 0x19], base: 0,
                      frame_cycles: 0, begun: [(0, 0); 16], nbegun: 0, ncalls: 0, wrote: [0; 3],
@@ -231,8 +240,8 @@ impl Preview {
     }
 
     /// Swap in a rebuilt image without disturbing playback. The player body and the blob are
-    /// replaced; the state region (`state_begin`..`state_end`, and the `FREQ_GEN` page) sits below
-    /// the player and is never copied, so cursors, the sounding note and the hard-restart window
+    /// replaced; the state region (`state_begin`..`state_end`) sits below the player and is never
+    /// copied, so cursors, the sounding note and the hard-restart window
     /// all survive. That is what makes a live edit inaudible.
     ///
     /// Three things happen that a memcpy does not do, and each is a class from this module's
@@ -261,12 +270,14 @@ impl Preview {
         let mut scratch = Bus::new();
         scratch.ram.copy_from_slice(&img.ram);
         let mut cpu = Cpu::default();
-        let init = *img.sym.get("init").ok_or("the player has no `init`")?;
-        cpu.run_call(&mut scratch, init);
+        cpu.run_call(&mut scratch, img.first_init()?);
 
+        // A generated table comes across with the blob; the generator does not, and `fresh`
+        // goes off, since the machine's next init is one after a first call
         let lo = img.player_addr as usize;
         let hi = img.blob_addr as usize + img.blob.len();
         self.bus.ram[lo..hi].copy_from_slice(&scratch.ram[lo..hi]);
+        self.fresh = false;
         let secs = |p: &crate::pack3::Packed| -> Vec<(String, usize)> {
             p.sections(None).into_iter().map(|x| (x.label, x.off)).collect()
         };
@@ -278,7 +289,7 @@ impl Preview {
             self.pre_play = Snap::default();
         }
 
-        let ent = Entries::from(&img.sym)?;
+        let ent = Entries::from(&img)?;
         let addrs = Self::smc_addrs(&img.sym);
         let old_addrs = Self::smc_addrs(&self.img.sym);
         for (n, v) in saved {
@@ -655,7 +666,8 @@ impl Preview {
         self.heard = Snap::default();
         self.pre_play = Snap::default();
         self.parked = [0; 3];
-        let e = self.ent.init;
+        let e = if self.fresh { self.ent.first } else { self.ent.init };
+        self.fresh = false;
         self.call(e);
     }
 
@@ -1524,12 +1536,12 @@ impl Preview {
         self.primed = primed;
     }
 
-    /// The image as `init` leaves it, on a scratch copy.
+    /// The image as `init` leaves it, on a scratch copy: a fresh one, so its first call.
     fn inited(&self) -> Bus {
         let mut scratch = Bus::new();
         scratch.ram.copy_from_slice(&self.img.ram);
         let mut cpu = Cpu::default();
-        cpu.run_call(&mut scratch, self.ent.init);
+        cpu.run_call(&mut scratch, self.ent.first);
         scratch
     }
 
@@ -1576,7 +1588,7 @@ impl Preview {
         let mut scratch = Bus::new();
         scratch.ram.copy_from_slice(&self.img.ram);
         let mut cpu = Cpu::default();
-        cpu.run_call(&mut scratch, self.ent.init);
+        cpu.run_call(&mut scratch, self.ent.first);
         let (lo, hi) = (self.img.player_addr as usize, self.img.code_end as usize);
         self.bus.ram[lo..hi].copy_from_slice(&scratch.ram[lo..hi]);
         // ...and what `init` derives that does not live in the body: each voice's orderlist base.

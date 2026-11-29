@@ -14,7 +14,9 @@ the top of the page is the packer refusing the song, as on the Song settings and
 
 ## The file
 
-The three text fields a SID player shows, 31 characters each.
+The three text fields a SID player shows, 31 characters each. SID players know only the letters of
+Western European languages: most other Latin letters go in without their accent, and any other
+character as a question mark.
 
 ### Title
 
@@ -50,8 +52,9 @@ at 64 - and rarely finds more.
 ### Load address
 
 In hex; empty is `$0800`, the preview's own address. An address the song does not fit at is
-refused, with the range it does fit in: a SID player will not load a file whose memory claim
-touches `$0000-$03ff` or `$d000` and up.
+refused, with the addresses it does fit at. The song has to keep clear of three areas: a SID
+player will not load a file that touches `$0000-$03ff` or `$d000` and up, and it keeps BASIC's ROM
+at `$a000-$bfff`.
 
 ### Zero page
 

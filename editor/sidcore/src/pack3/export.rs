@@ -19,7 +19,8 @@
 //! What a base can get wrong is placement, and both ways are refused with the addresses in them:
 //! an image whose tail runs into the I/O page, and one whose claim reaches down into `$0000-$03ff`
 //! -- the zero page, the stack and the vector page, which is the range libsidplayfp will not
-//! relocate into either.
+//! relocate into either. A `.sid` refuses a third, a claim reaching into `$a000-$bfff`
+//! (`sid_span`).
 use super::image::{self, Image3};
 use super::Opts;
 use crate::song::Song;
@@ -381,7 +382,8 @@ pub fn link_in(song: &Song, lay: &Layout) -> Result<Linked, String> {
 /// the first page whose claim clears `$0000-$03ff` -- the state block travels under the code, and
 /// `FREQ_GEN`'s table under that, so a song carrying one starts a page higher -- and the high end
 /// is the last whose image still ends below `$d000`. Both are derived from a built image, so a
-/// player change that moves either is reflected here without a second statement of it.
+/// player change that moves either is reflected here without a second statement of it. It is the
+/// image's range: a `.sid` also refuses the bases in it whose claim reaches into `$a000-$bfff`.
 pub fn base_range(song: &Song) -> Result<(u16, u16, u32), String> {
     base_range_in(song, &Layout::default())
 }
@@ -500,41 +502,68 @@ pub fn choose_base(song: &Song, page: Option<u16>) -> Result<Chosen, String> {
     Ok(Chosen { base: page + k, peak, mean, default_peak, default_mean })
 }
 
-/// The pages a relocating sidplayer may use: from just past the image up to $cfff. It stops at
-/// $d0 because libsidplayfp rejects a range whose first or last page falls in $0000-$03ff,
-/// $a000-$bfff or $d000-$ffff (`Bad reloc data`, and the tune does not load), and our own loaders
-/// ignore both bytes, so nothing downstream can see a wrong one.
-fn reloc_range(claim_end: u32) -> Result<(u8, u8), String> {
-    if claim_end > 0xd000 {
-        return Err(format!("the image ends at ${claim_end:04x}, past always-visible RAM"));
+/// The PSID header's relocation pages for a file loading over [lo, hi): the single largest run of
+/// free pages a relocating sidplayer may put its driver in, as the format asks, the lowest of
+/// equal runs, and `$ff` with no pages where there is none. The pages are `$04-$9f` and `$c0-$cf`:
+/// below `$0400` and from `$d000` up are the system's, and a PSID whose code is below `$a000` plays
+/// with BASIC's ROM at `$a000-$bfff`. libsidplayfp checks only a range's first and last page
+/// against those, so it loads a range that spans the ROM, and our own loaders ignore both bytes:
+/// nothing downstream can see a wrong one.
+fn reloc_range(lo: u32, hi: u32) -> (u8, u8) {
+    let (first, last) = (lo >> 8, (hi - 1) >> 8);
+    let mut best = (0xffu32, 0u32);
+    for (a, b) in [(0x04u32, 0x9fu32), (0xc0, 0xcf)] {
+        for (s, e) in [(a, b.min(first.saturating_sub(1))), (a.max(last + 1), b)] {
+            if s <= e && e - s + 1 > best.1 {
+                best = (s, e - s + 1);
+            }
+        }
     }
-    let start = ((claim_end + 0xff) >> 8) as u8;
-    let len = 0xd0u8.saturating_sub(start);
-    if len == 0 {
-        return Ok((0, 0));
+    (best.0 as u8, best.1 as u8)
+}
+
+// Windows-1252's characters at $80-$9f, where Latin-1 has control codes ('\0' where it has none).
+const CP1252_HIGH: [char; 32] = [
+    '\u{20ac}', '\0', '\u{201a}', '\u{192}', '\u{201e}', '\u{2026}', '\u{2020}', '\u{2021}',
+    '\u{2c6}', '\u{2030}', '\u{160}', '\u{2039}', '\u{152}', '\0', '\u{17d}', '\0',
+    '\0', '\u{2018}', '\u{2019}', '\u{201c}', '\u{201d}', '\u{2022}', '\u{2013}', '\u{2014}',
+    '\u{2dc}', '\u{2122}', '\u{161}', '\u{203a}', '\u{153}', '\0', '\u{17e}', '\u{178}',
+];
+
+// Latin Extended-A, $0100-$017f, by the letter without its accent, as HVSC spells such names. A '?'
+// is never read: Windows-1252 has that letter, or it is IJ or ij, written with two.
+const LATIN_EXT_A: &[u8; 128] = b"AaAaAaCcCcCcCcDdDdEeEeEeEeEeGgGgGgGgHhHhIiIiIiIiIi??JjKkkLlLlLlL\
+                                  lLlNnNnNnnNnOoOoOo??RrRrRrSsSsSs??TtTtTtUuUuUuUuUuUuWwYy?ZzZz??s";
+
+/// A PSID text field: Windows-1252, as the format has it, up to 31 bytes and the rest NUL. A
+/// letter it lacks goes in without its accent where Latin Extended-A has it, a combining accent is
+/// left out and its letter kept, and anything else is a '?'.
+fn psid_text(s: &str) -> [u8; 32] {
+    let mut out = Vec::with_capacity(32);
+    for c in s.chars() {
+        let u = c as u32;
+        match c {
+            _ if u < 0x100 => out.push(u as u8),
+            '\u{132}' => out.extend_from_slice(b"IJ"),
+            '\u{133}' => out.extend_from_slice(b"ij"),
+            '\u{300}'..='\u{36f}' => {}
+            _ => out.push(match CP1252_HIGH.iter().position(|&h| h == c) {
+                Some(i) => 0x80 + i as u8,
+                None if (0x100..0x180).contains(&u) => LATIN_EXT_A[u as usize - 0x100],
+                None => b'?',
+            }),
+        }
     }
-    let end = start as u16 + len as u16 - 1;
-    let forbidden = |p: u16| p < 0x04 || (0xa0..=0xbf).contains(&p) || p >= 0xd0;
-    if forbidden(start as u16) || forbidden(end) {
-        return Err(format!(
-            "relocation range ${start:02x}00-${end:02x}ff is one libsidplayfp rejects \
-             (it must avoid $0000-$03ff, $a000-$bfff and $d000-$ffff at both ends)"
-        ));
-    }
-    Ok((start, len))
+    let mut f = [0u8; 32];
+    let n = out.len().min(31);
+    f[..n].copy_from_slice(&out[..n]);
+    f
 }
 
 // A 0x7C-byte PSID v2 header (all multi-byte fields big-endian). loadAddress 0 => the emulator
 // takes the load address from the first two bytes of the data (our LOAD_ADDR word).
 fn psid_header(init: u16, play: u16, start_page: u8, page_len: u8, title: &str, author: &str,
                released: &str, sid_model: u8) -> Vec<u8> {
-    fn field32(s: &str) -> [u8; 32] {
-        let mut f = [0u8; 32];
-        for (i, b) in s.bytes().take(31).enumerate() {
-            f[i] = b;
-        }
-        f
-    }
     let mut h = Vec::with_capacity(0x7c);
     h.extend_from_slice(b"PSID");
     h.extend_from_slice(&2u16.to_be_bytes()); // version
@@ -545,9 +574,9 @@ fn psid_header(init: u16, play: u16, start_page: u8, page_len: u8, title: &str, 
     h.extend_from_slice(&1u16.to_be_bytes()); // songs
     h.extend_from_slice(&1u16.to_be_bytes()); // startSong
     h.extend_from_slice(&0u32.to_be_bytes()); // speed (0 = vsync)
-    h.extend_from_slice(&field32(title));
-    h.extend_from_slice(&field32(author));
-    h.extend_from_slice(&field32(released));
+    h.extend_from_slice(&psid_text(title));
+    h.extend_from_slice(&psid_text(author));
+    h.extend_from_slice(&psid_text(released));
     // flags: bit2 = PAL clock; bits4-5 = SID model, from the song's own setting (params.sid_model,
     // 1 = 6581 / 2 = 8580, defaulting to 8580). The preview
     // emulates the same chip, so what the editor plays and what a player picks up agree. Without
@@ -580,25 +609,21 @@ pub fn build_sid_for(song: &Song, file_title: &str) -> Result<Vec<u8>, String> {
     build_sid_full(song, &or(&e.title, file_title), e.author.trim(), &or(&e.released, RELEASED), &Layout::from(e))
 }
 
-/// What an export under `lay` delivers, for the export page: the block(s) the song claims and
-/// their sizes, from a real link (the first pads; a search moves it by its few bytes at most).
+/// What a `.sid` under `lay` delivers, for the export page: the block it loads over and its size,
+/// from a real link (the first pads; a search moves it by its few bytes at most).
 pub fn delivered(song: &Song, lay: &Layout) -> Result<String, String> {
-    let l = link_in(song, &Layout { search: None, ..*lay })?;
-    let (lo, end) = (l.image.player_addr as u32, l.end());
-    let state = claim_below(&l.image)?;
-    let top = state.iter().map(|&(_, _, hi)| hi as u32).fold(end, u32::max);
-    let low = state.iter().map(|&(_, a, _)| a as u32).fold(lo, u32::min);
-    Ok(if low >= lo {
-        format!("About {} bytes, one block: ${lo:04x}-${:04x}, the player's working memory included.", top - lo, top - 1)
-    } else {
-        let below: u32 = state.iter().map(|&(_, a, b)| (b - a) as u32).sum();
-        format!("About {} bytes of file at ${lo:04x}-${:04x}, and {below} of working memory the player claims below it, from ${low:04x}.",
-                end - lo, end - 1)
-    })
+    let (lo, hi) = sid_span(&link_in(song, &Layout { search: None, ..*lay })?)?;
+    Ok(format!("About {} bytes, one block: ${lo:04x}-${:04x}, the player's working memory included.", hi - lo, hi - 1))
 }
 
 fn build_sid_full(song: &Song, title: &str, author: &str, released: &str, lay: &Layout) -> Result<Vec<u8>, String> {
     sid_linked(song, title, author, released, lay).map(|s| s.0)
+}
+
+/// `build_sid_in`, and the address the player's code went to: the file loads below it where the
+/// player's working memory is under the code.
+pub fn build_sid_at(song: &Song, title: &str, author: &str, lay: &Layout) -> Result<(Vec<u8>, u16), String> {
+    sid_linked(song, title, author, RELEASED, lay).map(|(sid, l, ..)| (sid, l.image.player_addr))
 }
 
 /// The song's own .sid, as `build_sid_for` makes it, and the manifest of the image inside it. One
@@ -607,8 +632,8 @@ fn build_sid_full(song: &Song, title: &str, author: &str, released: &str, lay: &
 pub fn build_sid_manifest_for(song: &Song, file_title: &str) -> Result<(Vec<u8>, String), String> {
     let e = &song.export;
     let or = |s: &'_ str, d: &'_ str| -> String { if s.trim().is_empty() { d.to_string() } else { s.to_string() } };
-    let (sid, l, stub) = sid_linked(song, &or(&e.title, file_title), e.author.trim(), &or(&e.released, RELEASED), &Layout::from(e))?;
-    let m = manifest(song, &l, stub)?;
+    let (sid, l, stub, span) = sid_linked(song, &or(&e.title, file_title), e.author.trim(), &or(&e.released, RELEASED), &Layout::from(e))?;
+    let m = manifest(song, &l, stub, Some(span))?;
     Ok((sid, serde_json::to_string_pretty(&m).unwrap()))
 }
 
@@ -625,11 +650,44 @@ pub fn write_sid(song: &Song, path: &std::path::Path, file_title: &str, manifest
     Ok(())
 }
 
-// The .sid's bytes, the link they came from, and the multispeed stub's address where the .sid
-// starts there rather than at the player's init.
-fn sid_linked(song: &Song, title: &str, author: &str, released: &str, lay: &Layout) -> Result<(Vec<u8>, Linked, Option<u16>), String> {
+/// What a `.sid` of `l` loads over, [lo, hi): everything the player claims, as one block -- the
+/// code, the blob, a multispeed song's CIA stub and the player's working memory, which `init`
+/// clears on every call and so goes in as zeros. A tool that keeps a tune's load range clear, to
+/// place its own code or a relocating driver, then keeps the player's memory clear too.
+///
+/// The block keeps clear of `$a000-$bfff`: a PSID whose code is below `$a000` plays with BASIC's
+/// ROM there, and every loader here is RAM throughout, so nothing else would see a claim reaching
+/// in. The raw image is not held to it, for a demo that switches the ROM out.
+fn sid_span(l: &Linked) -> Result<(u32, u32), String> {
+    let addr = l.image.player_addr as u32;
+    let lo = claim_floor(l)?;
+    let stub = if l.calls > 1 { CIA_STUB_LEN as u32 } else { 0 };
+    let hi = claim_below(&l.image)?.iter().map(|&(_, _, hi)| hi as u32).fold(l.end() + stub, u32::max);
+    if hi > IO_BASE {
+        return Err(format!("the export at ${addr:04x} runs to ${:04x}, past the I/O page at $d000", hi - 1));
+    }
+    if lo < 0xc000 && hi > 0xa000 {
+        let (size, depth) = (hi - addr, addr - lo);
+        let below = 0xa000u32.checked_sub(size).map(|b| b & !0xff).filter(|&b| b >= LOWEST_CLAIM + depth);
+        let above = Some(0xc000 + depth).filter(|&b| b + size <= IO_BASE);
+        let fits = match (below, above) {
+            (Some(b), Some(a)) => format!(" -- below it the song fits at ${b:04x} and lower, above it at ${a:04x} and up"),
+            (Some(b), None) => format!(" -- below it the song fits at ${b:04x} and lower"),
+            (None, Some(a)) => format!(" -- above it the song fits at ${a:04x} and up"),
+            (None, None) => String::new(),
+        };
+        return Err(format!("the export at ${addr:04x} takes ${lo:04x}-${:04x}, which reaches into $a000-$bfff, \
+                            where a SID player has BASIC's ROM{fits}", hi - 1));
+    }
+    Ok((lo, hi))
+}
+
+// The .sid's bytes, the link they came from, the multispeed stub's address where the .sid starts
+// there rather than at the player's init, and the span the file loads over (`sid_span`).
+fn sid_linked(song: &Song, title: &str, author: &str, released: &str, lay: &Layout) -> Result<(Vec<u8>, Linked, Option<u16>, (u32, u32)), String> {
     let addr = lay.base.unwrap_or(EXPORT_PLAYER_ADDR);
     let l = link_in(song, lay)?;
+    let (lo, hi) = sid_span(&l)?;
     let mut prg = l.prg.clone();
     let (mut init, mut speed) = (l.init, 0u32);
     // The player is called and programs no timer, so a multispeed song gets a 13-byte stub past the
@@ -649,19 +707,18 @@ fn sid_linked(song: &Song, title: &str, author: &str, released: &str, lay: &Layo
         init = stub;
         speed = u32::MAX;
     }
-    // The free range starts above everything the song claims, not just above the image: the state
-    // region emits no bytes, and the compact layout (or `GOC_STATE`) puts it past the image, so
-    // sizing this from the image alone offers sidplayfp's driver a page the player is using -- which
-    // renders silent in sidplayfp while every emulator here plays it. With the state below the
-    // code, as it is by default, this is the image end unchanged.
-    let claim_top = (addr as u32 + (prg.len() - 2) as u32)
-        .max(l.image.sym("state_end").map_or(0, |a| a as u32));
-    let (start_page, page_len) = reloc_range(claim_top)?;
+    // The image and its stub over the span's zeros: the state, and in the page-aligned layout the
+    // page under the code it sits in.
+    let mut data = vec![0u8; (hi - lo) as usize];
+    let at = (addr as u32 - lo) as usize;
+    data[at..at + prg.len() - 2].copy_from_slice(&prg[2..]);
+    let (start_page, page_len) = reloc_range(lo, hi);
     let mut out = psid_header(init, l.play, start_page, page_len, title, author, released, song.params.sid_model);
     out[PSID_SPEED..PSID_SPEED + 4].copy_from_slice(&speed.to_be_bytes());
-    out.extend_from_slice(&prg);
+    out.extend_from_slice(&(lo as u16).to_le_bytes());
+    out.extend_from_slice(&data);
     let stub = (init != l.init).then_some(init);
-    Ok((out, l, stub))
+    Ok((out, l, stub, (lo, hi)))
 }
 
 /// The raw export for a demo or game: the same image as a plain .prg (load word first) plus its
@@ -673,26 +730,30 @@ pub fn build_raw(song: &Song, base: Option<u16>, zp: Option<u8>) -> Result<(Vec<
 /// `build_raw`, laid out as `lay` asks.
 pub fn build_raw_in(song: &Song, lay: &Layout) -> Result<(Vec<u8>, String), String> {
     let l = link_in(song, lay)?;
-    let m = manifest(song, &l, None)?;
+    let m = manifest(song, &l, None, None)?;
     Ok((l.prg, serde_json::to_string_pretty(&m).unwrap()))
 }
 
 // What a demo or a game needs to drive the linked image and read the song back as it plays.
-// `stub` is a multispeed .sid's own init, which sets the timer and goes on to the player's.
-fn manifest(song: &Song, l: &Linked, stub: Option<u16>) -> Result<serde_json::Value, String> {
+// `stub` is a multispeed .sid's own init, which sets the timer and goes on to the player's, and
+// `file` the span a .sid loads over (`sid_span`), the working memory in it as zeros.
+fn manifest(song: &Song, l: &Linked, stub: Option<u16>, file: Option<(u32, u32)>) -> Result<serde_json::Value, String> {
     let im = &l.image;
     let span = |a: u32, b: u32| format!("${a:04x}-${b:04x}");
-    // a multispeed .sid's stub follows the image in the file
-    let (load, end) = (im.player_addr as u32, l.end() + if stub.is_some() { CIA_STUB_LEN as u32 } else { 0 });
-    // Every region the player touches, low to high. The state block and, under FREQ_GEN, the
-    // generated table are not in the file -- init writes both -- so an integrator told only the
-    // image span is told the smaller half. `claim_below` derives them from the image's symbols.
+    let (load, end) = file.unwrap_or((im.player_addr as u32, l.end()));
+    // Every region the player touches, low to high. In the raw image the state block and, under
+    // FREQ_GEN, the generated table are not in the file -- init writes both -- so an integrator
+    // told only the image span is told the smaller half. `claim_below` derives them from the
+    // image's symbols.
     let below = claim_below(im)?;
     // A state region that follows the image (the compact layout) makes the claim one block, from
     // the load address to the state's end: the few bytes between them -- the page-fit pad, the
-    // room a multispeed .sid's CIA stub takes -- are the layout's and are claimed with it.
+    // room a multispeed .sid's CIA stub takes -- are the layout's and are claimed with it. A .sid's
+    // file is its whole claim.
     let trailing = below[0].1 as u32 >= end;
-    let claim: Vec<String> = if trailing {
+    let claim: Vec<String> = if file.is_some() {
+        vec![span(load, end - 1)]
+    } else if trailing {
         vec![span(load, below[0].2 as u32 - 1)]
     } else {
         let mut c: Vec<String> = below.iter().map(|&(_, lo, hi)| span(lo as u32, hi as u32 - 1)).collect();
@@ -723,7 +784,9 @@ fn manifest(song: &Song, l: &Linked, stub: Option<u16>) -> Result<serde_json::Va
         "blob": { "addr": format!("${:04x}", im.blob_addr), "bytes": im.blob.len() },
         "state": { "span": span(below[0].1 as u32, below[0].2 as u32 - 1),
                    "bytes": below[0].2 - below[0].1,
-                   "note": if trailing {
+                   "note": if file.is_some() {
+                       "in the file, as zeros: every init call clears it"
+                   } else if trailing {
                        "after the blob, not in the file: it travels with the load address and \
                         every init call clears it"
                    } else {

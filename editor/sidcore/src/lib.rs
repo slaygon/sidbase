@@ -3595,11 +3595,12 @@ fn with_time_map<R>(tick: u32, refresh: bool, f: impl FnOnce(&[u32], u32) -> R) 
     Some(f(map, *multi))
 }
 
-/// Would the song export under `e`? The packer's and the placement rules' own refusal if not.
-/// The first pads, not the search: it answers the same and the page asks on every change.
+/// Would the song export under `e`? The packer's and the placement rules' own refusal if not, a
+/// `.sid`'s among them, since the settings are the `.sid`'s. The first pads, not the search: it
+/// answers the same and the page asks on every change.
 pub fn export_check(e: &song::ExportSettings) -> Result<(), String> {
     let lay = pack3::export::Layout { search: None, ..pack3::export::Layout::from(e) };
-    with_song(|s| pack3::export::link_in(s, &lay).map(|_| ())).unwrap_or_else(|| Err("no song loaded".into()))
+    with_song(|s| pack3::export::build_sid_in(s, "", "", &lay).map(|_| ())).unwrap_or_else(|| Err("no song loaded".into()))
 }
 
 /// What the song's export delivers under `e`: its block(s) and their rough size.

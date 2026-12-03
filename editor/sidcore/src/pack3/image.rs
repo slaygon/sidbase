@@ -140,7 +140,8 @@ fn lower_measured(song: &Song, o: &super::Opts, player_addr: u16, caps: &mut Opt
 /// it cannot land before its span is out -- unless its distance is under the calls it gets, where
 /// the count stops at the distance and the rate is one unit a call either way. A line the pass
 /// does not reach keeps the rate the tick lengths give. The frequency is the probe's, so it is the
-/// song's only where no line before it on the note has crawled.
+/// song's only where no line before it on the note has crawled. Where a note's wave row sets the
+/// line's own start after the line has moved, both are taken again from that frame.
 fn measure_bends(song: &Song, o: &super::Opts, player_addr: u16) -> Result<super::bend::Measured, String> {
     let mut op = o.clone();
     op.bend_probe = true;
@@ -177,9 +178,11 @@ fn measure_bends(song: &Song, o: &super::Opts, player_addr: u16) -> Result<super
                 n += (q - p).unsigned_abs();
             } else if (q - fq).unsigned_abs() <= calls {
                 // a note's wave row set the line's starting pitch this frame, and under VIB_OFFSET
-                // the effect moved on from it in the same frame
-                start.get_or_insert(fq as u16);
-                n += (q - fq).unsigned_abs();
+                // the effect moved on from it in the same frame. It writes over whatever the line
+                // moved by before it, off a row that holds another pitch first (a click's fixed
+                // one), so the line leaves from here, on the calls from here on.
+                start = Some(fq as u16);
+                n = (q - fq).unsigned_abs();
             }
         }
         out.insert((v, s.from), (n.min(u32::MAX as u64) as u32, start));

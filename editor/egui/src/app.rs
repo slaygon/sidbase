@@ -8254,6 +8254,9 @@ pub enum Msg {
     OutputMissing,
     OutputFailed,
     InstanceNotStarted,
+    // the window's OpenGL draws without the graphics card (main.rs, startup.rs)
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    SoftwareDrawing,
 }
 
 impl Msg {
@@ -8302,6 +8305,7 @@ impl Msg {
             Msg::OutputMissing => "D01",
             Msg::OutputFailed => "D02",
             Msg::InstanceNotStarted => "N01",
+            Msg::SoftwareDrawing => "G01",
         }
     }
 
@@ -12826,6 +12830,15 @@ impl Editor {
     pub fn end_recovery(&mut self) {
         if let Some(r) = self.recovery.take() {
             r.end();
+        }
+    }
+
+    /// At start, where the window's OpenGL draws without the graphics card (main.rs): `why` in the
+    /// status bar, unless the start has put something there already -- a song restored after a crash.
+    #[cfg(target_os = "linux")]
+    pub fn drawing_in_software(&mut self, why: String) {
+        if self.status.is_none() {
+            self.say(Msg::SoftwareDrawing, why);
         }
     }
 

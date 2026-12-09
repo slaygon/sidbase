@@ -42,6 +42,9 @@ eframe = { version = "0.37", features = ["glow"] }
 # all three, x11rb with randr and xkb, so they compile nothing new.
 x11rb = { version = "0.13", default-features = false, features = ["randr", "xkb"] }
 xkeysym = "0.2"
+# dlopen, to find which of the libraries the window loads as it opens are missing (startup.rs). x11-dl
+# and the rest already build it, so it compiles nothing new.
+libc = "0.2"
 raw-window-handle = "0.6"
 
 # Finder hands a dropped or double-clicked .sidbase over as an Apple Event (src/macos.rs).

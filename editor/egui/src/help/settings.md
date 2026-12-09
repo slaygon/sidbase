@@ -143,8 +143,8 @@ Running the programs costs a few cycles a frame on average, up to about 250 wher
 
 The order a hard-restarted note's start writes the envelope and the gate, which decides whether the SID's envelope delay of about 33 ms engages - a sound composers shape, not a fault. An instrument made for one order can sound quite different under another, percussion most. Needs **Hard restart** on.
 
-- *Delay-bug safe* - sustain and release after the gate, so the envelope starts at once: Cadaver's order, and CensorEd's and SID-Wizard's.
-- *Envelope first* - the envelope before the gate, engaging the delay: SidFactory2's, and GoatTracker's normal player's.
+- *Delay-bug safe* - sustain and release after the gate, so the envelope starts at once: Cadaver's order, and CensorEd's.
+- *Envelope first* - the envelope before the gate, which can engage the delay: SidFactory2's, GoatTracker's normal player's and SID-Wizard's.
 - *Gate first* - the gate, then the envelope: GoatTracker's alternative player, which GoatTracker picks for an **HR ADSR** of `F000` or more.
 - *Origin* - envelope first for SIDbase, GoatTracker and SidFactory2 songs (gate first for the first two at `F000` or more), delay-bug safe for every other song.
 

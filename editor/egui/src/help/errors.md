@@ -255,3 +255,16 @@ No output could be opened - most often a device another program holds for itself
 ### N01 New instance not started
 
 **File > New Instance** could not start another SIDbase, most often because its program has been moved or replaced since this one started.
+
+## Graphics
+
+### G01 Drawing in software
+
+SIDbase is drawing its window on the processor alone, without the graphics card. On Linux this happens when:
+- the card's OpenGL driver did not start, and SIDbase started again in software;
+- the system's OpenGL has no driver for the card, as on a remote desktop or in a virtual machine;
+- `LIBGL_ALWAYS_SOFTWARE` is set.
+
+Everything works, but drawing takes far more of the processor: a large window can keep several cores busy while SIDbase has the focus, and a slower computer draws fewer frames a second. A smaller window costs less.
+
+To draw on the card, install its OpenGL driver: on most Linux systems Mesa's, which Debian and Ubuntu have in the package `libgl1-mesa-dri`, or else the card maker's own. SIDbase draws on the card again by itself once the driver starts.

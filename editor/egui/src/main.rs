@@ -5,6 +5,8 @@
 mod app;
 #[cfg(target_os = "macos")]
 mod macos;
+#[cfg(target_os = "linux")]
+mod startup;
 
 use app::Editor;
 use eframe::egui;
@@ -20,6 +22,8 @@ impl eframe::App for Editor {
             if !ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Key { .. }))) {
                 pace();
             }
+            #[cfg(target_os = "linux")]
+            software_watch(ui.input(|i| i.focused));
             // F11 as it ships: full screen on / off -- like every shortcut, not while a text field holds
             // the keyboard. Shift+F11 is the page filling the window, the editor's own (app.rs).
             // Nor while the Input tab's Listen waits for a key: the key is the Listen's.
@@ -78,6 +82,10 @@ impl eframe::App for Editor {
 /// (see main); None while the swap does.
 static PACE: std::sync::OnceLock<Option<std::time::Duration>> = std::sync::OnceLock::new();
 
+// The same for drawing in software whose swap turned out not to wait (`software_watch`), in
+// nanoseconds: 0 until then.
+static SOFTWARE_PACE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 // Start the frame on the next tick of a fixed grid at the monitor's refresh, where a vsync'd
 // swap would have released it -- and without which a repainting egui free-runs a core. A key or a
 // MIDI message arriving meanwhile ends the wait: winit hands the window its events only between
@@ -85,7 +93,11 @@ static PACE: std::sync::OnceLock<Option<std::time::Duration>> = std::sync::OnceL
 // in under 10 ms. The frame draws at once -- a MIDI message is read in it, a key in the next,
 // which does not wait (`ui`).
 fn pace() {
-    let Some(period) = PACE.get().copied().flatten() else { return };
+    let software = || match SOFTWARE_PACE.load(std::sync::atomic::Ordering::Relaxed) {
+        0 => None,
+        ns => Some(std::time::Duration::from_nanos(ns)),
+    };
+    let Some(period) = PACE.get().copied().flatten().or_else(software) else { return };
     static ORIGIN: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
     let origin = *ORIGIN.get_or_init(std::time::Instant::now);
     let p = period.as_secs_f64();
@@ -112,6 +124,40 @@ fn key_moved() -> bool {
 #[cfg(not(any(target_os = "linux", target_os = "windows")))]
 fn key_moved() -> bool {
     false
+}
+
+// Drawing in software with frames not paced yet: the refresh, and the frames drawn since the window
+// last took the focus or the last second's count.
+#[cfg(target_os = "linux")]
+static SOFTWARE: std::sync::Mutex<Option<(f64, std::time::Instant, u32)>> = std::sync::Mutex::new(None);
+
+// A software renderer's swap may wait for vblank (Mesa's through the Present extension) or not (Mesa's
+// put to the window with XPutImage), and where it does not, a window with the focus, which repaints
+// every frame, draws as often as every core the renderer takes allows. A second with a tenth more
+// frames than the refresh is a swap that does not wait, and frames are paced from then on as under a
+// compositor. A swap that does wait is left to it: paced as well, a frame would wait twice.
+#[cfg(target_os = "linux")]
+fn software_watch(focused: bool) {
+    let mut watch = SOFTWARE.lock().unwrap();
+    let Some((hz, from, frames)) = watch.as_mut() else { return };
+    let hz = *hz;
+    if !focused {
+        (*from, *frames) = (std::time::Instant::now(), 0);
+        return;
+    }
+    *frames += 1;
+    let t = from.elapsed().as_secs_f64();
+    if t < 1.0 {
+        return;
+    }
+    if *frames as f64 > hz * 1.1 * t {
+        SOFTWARE_PACE.store((1e9 / hz).round() as u64, std::sync::atomic::Ordering::Relaxed);
+        KEYS.get_or_init(x11pace::KeyWatch::open);
+        eprintln!("display: the software swap does not wait for vblank, frames paced at {hz:.3} Hz");
+        *watch = None;
+    } else {
+        (*from, *frames) = (std::time::Instant::now(), 0);
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -295,6 +341,8 @@ fn main() {
     if std::env::var_os("SB_DEBUG").is_some() {
         app::SB_DEBUG.store(true, std::sync::atomic::Ordering::Relaxed);
     }
+    #[cfg(target_os = "linux")]
+    startup::watch();
     // glow on Linux (clean X11 window resize), wgpu elsewhere (Metal on macOS, DXGI on Windows).
     // Each Renderer variant only exists where its backend is compiled, so the pick is cfg-gated.
     #[cfg(target_os = "linux")]
@@ -308,7 +356,7 @@ fn main() {
     // swap-interval request, and winit reports the queued GLXBadContextTag as a panic the
     // moment the window is mapped -- SIDBASE_NO_VSYNC=1 skips the request, paced the same.
     #[cfg(target_os = "linux")]
-    let glow_options = {
+    let (glow_options, hz) = {
         let x11 = x11pace::probe();
         let hz = x11.and_then(|x| x.1).unwrap_or(60.0);
         let paced = match std::env::var("SIDBASE_VSYNC").as_deref() {
@@ -321,7 +369,7 @@ fn main() {
             eprintln!("display: swap without vsync, frames paced at {hz:.3} Hz");
             KEYS.set(x11pace::KeyWatch::open()).ok();
         }
-        eframe::egui_glow::GlowConfiguration { vsync: !paced, ..Default::default() }
+        (eframe::egui_glow::GlowConfiguration { vsync: !paced, ..Default::default() }, hz)
     };
     // On Windows SIDbase always paces its own frames, wgpu's swap neither waiting for vblank nor
     // queueing a second frame: a swap that waits holds the next frame, and the keys and MIDI notes
@@ -388,10 +436,22 @@ fn main() {
                 _ => {}
             }
         }
-        Ok(Box::new(Editor::new()))
+        #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+        let mut editor = Editor::new();
+        #[cfg(target_os = "linux")]
+        if let Some(why) = startup::window_up(_cc.gl.as_deref()) {
+            editor.drawing_in_software(why);
+            if PACE.get().copied().flatten().is_none() {
+                *SOFTWARE.lock().unwrap() = Some((hz, std::time::Instant::now(), 0));
+            }
+        }
+        Ok(Box::new(editor))
     });
-    if let Err(e) = eframe::run_native("SIDbase", opts, app) {
+    let run = eframe::run_native("SIDbase", opts, app);
+    if let Err(e) = &run {
         eprintln!("eframe: {e}");
+        #[cfg(target_os = "linux")]
+        startup::failed(e);
     }
     // Fade the output out and let it drain before we tear the audio device down, so exit
     // does not cut a live DC-biased note mid-waveform (the exit "scrunch").
@@ -399,8 +459,9 @@ fn main() {
     // The audio/scope threads hold C++ reSIDfp objects. std::process::exit runs libc
     // exit(), which fires atexit / C++ static destructors -- those race the still-running
     // threads ("pure virtual method called"). _exit terminates immediately without running
-    // any destructors, which is what we want: let the OS reclaim everything.
-    unsafe { libc_exit(0) };
+    // any destructors, which is what we want: let the OS reclaim everything. A start that failed
+    // exits 1, for whatever started it.
+    unsafe { libc_exit(i32::from(run.is_err())) };
 }
 
 extern "C" {

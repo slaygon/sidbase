@@ -23,7 +23,10 @@ What a frame's extra calls to the player run.
 - *Whole player* - every call plays the whole song, as in GoatTracker (**Calls a frame** sets how many): twice the calls, twice the tick resolution for twice the raster time. Tempos and tick lengths count calls, so more calls re-time the tune. Songs saved before this choice existed are on it.
 - *Instruments* - the song steps once a frame, as without multispeed, and the extra calls step only the instruments' lanes - waveform and pitch, pulse, the Vibrato curve and the cutoff - at the [Voice rates](settings.md#voice-rates) below. A finished song keeps its timing while its sounds move faster. Vibrato, slides, glides and bend lines still move once a frame, and a note's first frame is its own.
 
-Under *Instruments*, an extra call costs about two thirds of a frame's time, more where it steps a Vibrato curve or the cutoff, and about a whole frame's where an instrument steps its lanes at different rates. Under *Whole player*, a whole frame's.
+Under *Whole player*, an extra call takes about as much raster time as the player does without multispeed. Under *Instruments*, it takes about two thirds as much.
+
+- An *Instruments* call that steps a Vibrato curve or the cutoff takes more.
+- Where an instrument steps its lanes at different rates, a call takes about as much as under *Whole player*.
 
 ### Calls a frame
 
@@ -35,7 +38,7 @@ Under *Whole player*: calls to the player a frame, 1 to 16. Tempos count calls, 
 | 2 | +13 | about x2 |
 | 4 | +13 | about x4 |
 
-The 13 bytes set the timer up; each extra call costs about a frame's time.
+The 13 bytes set the timer up; each extra call takes about as much raster time as the player does without multispeed.
 
 ### Voice rates
 
@@ -48,9 +51,9 @@ An instrument's lane can have a **Rate** of its own, beside its Speed in the ins
 | Voice rates | Bytes | Cycles |
 |---|---|---|
 | 1x on every voice | - | - |
-| faster on any voice | about +150 | each extra call: 2/3 to 1 frame |
+| faster on any voice | about +150 | each extra call: 2/3 to all of the cycles at 1x |
 
-The bytes are mostly the player's code for stepping lanes between frames, 100 to 330, more where instruments have rates of their own. An extra call costs two thirds of a frame to a whole one, by how busy its lanes are.
+The bytes are mostly the player's code for stepping lanes between frames, 100 to 330, more where instruments have rates of their own. An extra call takes about two thirds of the player's raster time at 1x, up to all of it on busy lanes.
 
 ### Swing
 

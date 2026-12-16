@@ -1,6 +1,6 @@
 [package]
 name = "sidbase"
-version = "0.6.5"
+version = "0.6.6"
 edition = "2021"
 rust-version = "1.95"
 description = "SIDbase native editor: eframe front-end over sidcore + egui-daw."
@@ -63,7 +63,20 @@ winresource = { version = "0.1", default-features = false }
 
 # egui-winit, vendored with its local changes marked SIDBASE LOCAL DIVERGENCE (editor/vendor/egui-winit,
 # VENDORED.md). Re-vendor it with every egui upgrade: cargo only warns that a patch went unused.
-# cpal the same way (editor/vendor/cpal), its ASIO clock fixed until a cpal release has the fix.
+# cpal the same way (editor/vendor/cpal), and the asio-sys under its ASIO host, until their releases
+# have the fixes.
 [patch.crates-io]
 egui-winit = { path = "../vendor/egui-winit" }
 cpal = { path = "../vendor/cpal" }
+asio-sys = { path = "../vendor/asio-sys" }
+
+# The downloads' build, made by the build-*.sh scripts: as fast as a release build and smaller, by a
+# third where there are symbols to strip and by a tenth on Windows, for three times its build time,
+# so a plain `cargo build --release` stays as it is. panic stays "unwind": with "abort", a panic on
+# another thread, the audio engine's or an export's, would close the editor rather than end that
+# thread alone.
+[profile.dist]
+inherits = "release"
+lto = "fat"
+codegen-units = 1
+strip = "symbols"

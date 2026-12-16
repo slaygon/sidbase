@@ -38,6 +38,58 @@ pub struct Devices {
 }
 
 impl Device {
+    // SIDBASE LOCAL DIVERGENCE (2026-12-15, docs/DECISIONS.md): the device of the driver of this name,
+    // with no other driver loaded on the way to it (`Host::device_by_id`).
+    pub(super) fn by_name(asio: &sys::Asio, name: &str) -> Option<Self> {
+        com::com_initialized();
+        let driver = asio.load_driver(name).ok()?;
+        Self::of(&driver, name.to_owned())
+    }
+
+    // SIDBASE LOCAL DIVERGENCE (2026-12-15): what `Devices::next` made of a driver it had loaded, out
+    // of it unchanged for `by_name`. None for a driver with no channels, or that will not say.
+    fn of(driver: &sys::Driver, name: String) -> Option<Self> {
+        let channels = driver.channels().ok()?;
+        if channels.ins == 0 && channels.outs == 0 {
+            return None;
+        }
+
+        // Some drivers (e.g. Realtek ASIO) return 0 for sample_rate() until a
+        // stream is active. Treat 0 as "not yet known" rather than skipping.
+        let sample_rate = driver.sample_rate().unwrap_or(0.0);
+
+        let buffer_size_range = driver.buffersize_range().ok()?;
+
+        let input_sample_format = driver
+            .input_data_type()
+            .ok()
+            .and_then(|t| convert_data_type(&t));
+        let output_sample_format = driver
+            .output_data_type()
+            .ok()
+            .and_then(|t| convert_data_type(&t));
+
+        let supported_sample_rates: Box<[SampleRate]> = crate::COMMON_SAMPLE_RATES
+            .iter()
+            .copied()
+            .filter(|&r| driver.can_sample_rate(r.into()).unwrap_or(false))
+            .collect();
+
+        Some(Device {
+            name,
+            channels_in: channels.ins as ChannelCount,
+            channels_out: channels.outs as ChannelCount,
+            sample_rate: sample_rate as SampleRate,
+            buffer_size_min: buffer_size_range.min as FrameCount,
+            buffer_size_max: buffer_size_range.max as FrameCount,
+            input_sample_format,
+            output_sample_format,
+            supported_sample_rates,
+            // Initialize with sentinel value so it never matches global flag state (0 or 1).
+            current_callback_flag: Arc::new(AtomicU32::new(u32::MAX)),
+        })
+    }
+
     pub fn description(&self) -> Result<DeviceDescription, Error> {
         let direction = crate::device_description::direction_from_counts(
             Some(self.channels_in),
@@ -179,51 +231,11 @@ impl Iterator for Devices {
             let name = self.drivers.next()?;
             match self.asio.load_driver(&name) {
                 Ok(driver) => {
-                    let Ok(channels) = driver.channels() else {
+                    let Some(device) = Device::of(&driver, name) else {
                         continue;
                     };
-                    if channels.ins == 0 && channels.outs == 0 {
-                        continue;
-                    }
-
-                    // Some drivers (e.g. Realtek ASIO) return 0 for sample_rate() until a
-                    // stream is active. Treat 0 as "not yet known" rather than skipping.
-                    let sample_rate = driver.sample_rate().unwrap_or(0.0);
-
-                    let Ok(buffer_size_range) = driver.buffersize_range() else {
-                        continue;
-                    };
-
-                    let input_sample_format = driver
-                        .input_data_type()
-                        .ok()
-                        .and_then(|t| convert_data_type(&t));
-                    let output_sample_format = driver
-                        .output_data_type()
-                        .ok()
-                        .and_then(|t| convert_data_type(&t));
-
-                    let supported_sample_rates: Box<[SampleRate]> = crate::COMMON_SAMPLE_RATES
-                        .iter()
-                        .copied()
-                        .filter(|&r| driver.can_sample_rate(r.into()).unwrap_or(false))
-                        .collect();
-
                     self.current_driver = Some(driver);
-
-                    return Some(Device {
-                        name,
-                        channels_in: channels.ins as ChannelCount,
-                        channels_out: channels.outs as ChannelCount,
-                        sample_rate: sample_rate as SampleRate,
-                        buffer_size_min: buffer_size_range.min as FrameCount,
-                        buffer_size_max: buffer_size_range.max as FrameCount,
-                        input_sample_format,
-                        output_sample_format,
-                        supported_sample_rates,
-                        // Initialize with sentinel value so it never matches global flag state (0 or 1).
-                        current_callback_flag: Arc::new(AtomicU32::new(u32::MAX)),
-                    });
+                    return Some(device);
                 }
                 // A different driver is already loaded (e.g. an active Stream holds it). Stop
                 // cleanly rather than spinning through the rest of the list.

@@ -12,7 +12,7 @@ costs nothing. The Export page's [packing scheme](export.md#packing-scheme) has 
 |  | 2 | +13 | about x2 |
 |  | 4 | +13 | about x4 |
 | [Voice rates](settings.md#voice-rates) | 1x on every voice | - | - |
-|  | faster on any voice | about +150 | each extra call: 2/3 to 1 frame |
+|  | faster on any voice | about +150 | each extra call: 2/3 to all of the cycles at 1x |
 | [Swing](settings.md#swing) | none | - | - |
 |  | any swing | +18 | +19 a tick |
 | [Last clip wins](settings.md#last-clip-wins) | off | - | - |

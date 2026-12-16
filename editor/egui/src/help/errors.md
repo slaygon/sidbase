@@ -244,11 +244,21 @@ The device the editor plays through is picked under **Preferences > Audio > Devi
 
 ### D01 Output device not found
 
-The device picked under **Device** was not there when the editor opened it - unplugged, switched off, or named differently by the computer now - so the system's default output plays instead, or with **Interface driver** picked under **Driver**, the first interface driver. Plugged in or switched on, the device plays again, stopping the song - an interface driver once you pick it again. The message goes by itself once the device plays.
+The device picked under **Device** was not there when the editor opened it - unplugged, switched off, or named differently by the computer now - so the system's default output plays instead. Plugged in or switched on, the device plays again, stopping the song. The message goes by itself once the device plays.
 
 ### D02 Nothing plays
 
 No output could be opened - most often a device another program holds for itself, or one the audio system will not run at the editor's settings. Nothing plays until another is picked under **Preferences > Audio > Device**: **System default**, or the same device again once it is free. The message goes by itself once a device plays.
+
+### D03 Interface driver not opened
+
+The interface driver picked under **Device** did not open, so Windows audio plays instead. Most often its interface is switched off or unplugged, or another program holds the driver: many take one program at a time. Pick it again under **Device** once it is ready. The message goes by itself once the driver plays.
+
+### D04 Interface driver closed SIDbase
+
+An interface driver runs inside SIDbase, so a fault in the driver can close SIDbase as well. The one in the message was being opened when SIDbase closed, so SIDbase has started on Windows audio instead of running into it again. Pick it again under **Device** to give it another try. If it closes SIDbase again, its maker may have a newer version.
+
+The message also appears when a driver does not answer at all. Nothing plays then until you start SIDbase again, which it does on Windows audio.
 
 ## New Instance
 

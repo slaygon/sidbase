@@ -910,6 +910,32 @@ fn manifest(song: &Song, l: &Linked, stub: Option<u16>, file: Option<(u32, u32)>
     })).collect();
     m.insert("voices".into(), serde_json::Value::Array(voices));
     m.insert("records".into(), serde_json::Value::Array(records));
+    // Nothing in the player counts the song's ticks: the editor counts them by the frame counter a
+    // call enters with (`edpack3`'s `call`), and a demo counts them by the same test. A pass of the
+    // Instruments multispeed carries the counter through, so there the test needs `ms_i` beside it.
+    let passes = im.sym("ms_i");
+    let mut clock = serde_json::json!({
+        "counter": format!("${:04x}", sym("speed_counter")?),
+        "beat_ticks": song.params.beat_ticks.max(1),
+        "beats_per_bar": song.params.time_sig[0].max(1),
+        "note": format!("read before each play call: when counter holds 1{}, the call starts the song's next \
+                         tick, tick 0 the first after init. TEMPO and SWING commands change the calls a tick \
+                         takes, and the counter with them. Tick t starts a beat where t % beat_ticks is 0, \
+                         and a bar where t % (beat_ticks * beats_per_bar) is 0, as the editor's metronome \
+                         clicks, and the count runs on past the song's end as the clicks do. The Clock's Bars \
+                         numbers tick t bar t / (beat_ticks * beats_per_bar) + 1, beat t / beat_ticks % \
+                         beats_per_bar + 1; past the end it goes back with the voices, to the place their \
+                         steps and loop_tick give",
+                        if passes.is_some() { " and passes holds 0" } else { "" }),
+    });
+    if let Some(p) = passes {
+        clock["passes"] = serde_json::json!(format!("${p:04x}"));
+        clock["passes_note"] = serde_json::json!(
+            "the Instruments multispeed: a frame's first play call plays the song and its other calls step \
+             only the instruments, carrying counter through unchanged; passes holds the calls left in the \
+             frame, so 0 says the next call is a frame's first");
+    }
+    m.insert("clock".into(), clock);
     m.insert("readback".into(), serde_json::json!([
         "each voice's bytes are read between play calls",
         "instrument: the record the voice sounds, or sounded last; records names the song's instrument \

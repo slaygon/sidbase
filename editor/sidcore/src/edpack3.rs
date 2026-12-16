@@ -256,8 +256,8 @@ impl Preview {
     /// moves a section leaves those pointing into the old layout; re-seating them is the host-side
     /// re-seat's job (`reseat_edit`), so the swap alone is transparent only where the layout held.
     ///
-    /// Returns whether the layout moved -- the blob's sections or the state region's -- which a
-    /// value edit can do (the song's first Vibrato adds a record column and a state block): the
+    /// Returns whether the layout moved -- the blob's base or its sections, or the state region's --
+    /// which a value edit can do (the song's first Vibrato adds a record column and a state block): the
     /// caller then re-seats (`reseat_edit`), since the voices' sequence and orderlist pointers
     /// still address the old blob.
     pub fn reload(&mut self, img: Image3) -> Result<bool, String> {
@@ -278,11 +278,18 @@ impl Preview {
         let hi = img.blob_addr as usize + img.blob.len();
         self.bus.ram[lo..hi].copy_from_slice(&scratch.ram[lo..hi]);
         self.fresh = false;
-        let secs = |p: &crate::pack3::Packed| -> Vec<(String, usize)> {
-            p.sections(None).into_iter().map(|x| (x.label, x.off)).collect()
+        // What the state region holds addresses into: each section where it sits, from the blob's
+        // base -- which the blob ladder moves a page when a code path grows the player into it, every
+        // offset staying as it was -- and each sequence's own start (`seq_lo`/`seq_hi`).
+        let layout = |i: &Image3| -> (u16, Vec<(String, usize, Vec<u8>)>) {
+            let secs = i.packed.sections(None).into_iter().map(|x| {
+                let starts = if matches!(x.label.as_str(), "seq_lo" | "seq_hi") { x.bytes } else { Vec::new() };
+                (x.label, x.off, starts)
+            });
+            (i.blob_addr, secs.collect())
         };
         let remapped = self.remap_state(&img, &scratch)?;
-        let moved = remapped || secs(&self.img.packed) != secs(&img.packed);
+        let moved = remapped || layout(&self.img) != layout(&img);
         if remapped {
             // snapshots of the old layout name other bytes in the new one
             self.heard = Snap::default();

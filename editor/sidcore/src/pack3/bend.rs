@@ -398,7 +398,10 @@ pub(super) fn lower(entries: &mut [Vec<Entry>; 3], ftab: &[u32], top: usize, tic
         // tied there, or by a glide's own slide, which runs only where no line leaves the glide's
         // step -- one strictly between. A glide on `a` or `b` is a line's, and starts from it.
         let reinit = |a: u32, b: u32| struck.iter().any(|&(n, resets)| (a..=b).contains(&n) && (resets || (a < n && n < b)));
-        let mut landed: Option<(u32, u16)> = None;
+        // Where the line before ended: its tick, its frequency, and whether it moved at all -- one the
+        // measurement gave no call (a click's fixed pitches over its whole span) leaves the voice
+        // where the song put it, which the measurement saw.
+        let mut landed: Option<(u32, u16, bool)> = None;
         for (k, s) in segs.iter().enumerate() {
             if layered {
                 // Each line lands on its end exactly, so the next leaves from there (`s.fq`). The
@@ -414,11 +417,11 @@ pub(super) fn lower(entries: &mut [Vec<Entry>; 3], ftab: &[u32], top: usize, tic
                 });
                 continue;
             }
-            let (calls, start) = measured.and_then(|m| m.get(&(v, s.from)).copied())
-                .unwrap_or_else(|| (frames(s.from, s.to, s.on_note), None));
+            let measured_line = measured.and_then(|m| m.get(&(v, s.from)).copied());
+            let (calls, start) = measured_line.unwrap_or_else(|| (frames(s.from, s.to, s.on_note), None));
             let calls = calls.max(1);
             let fq = match landed {
-                Some((t, f)) if !reinit(t, s.from) => f,
+                Some((t, f, moved)) if !reinit(t, s.from) && (moved || start.is_none()) => f,
                 _ => start.unwrap_or(s.fq),
             };
             let dist = (fq as i32 - s.tq as i32).unsigned_abs();
@@ -457,7 +460,7 @@ pub(super) fn lower(entries: &mut [Vec<Entry>; 3], ftab: &[u32], top: usize, tic
                     land(up, rate) as u16
                 }
                 _ => s.tq,
-            }));
+            }, measured_line.is_none_or(|(n, _)| n > 0)));
             lines.insert((v, s.from), line);
             spans.push(Span { v, from: s.from, to: s.to, fq: s.fq });
         }

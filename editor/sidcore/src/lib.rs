@@ -5878,29 +5878,42 @@ where
 // WASAPI (shared) and CoreAudio report the real engine/device rate via
 // default_output_config, and forcing a different rate there would add an engine
 // resample (Windows) or switch the whole device (macOS) -- so off Linux, trust the
-// default. SIDBASE_RATE overrides on any platform for odd hardware.
-fn pick_output_config(device: &cpal::Device) -> Option<cpal::SupportedStreamConfig> {
-    let default = device.default_output_config().ok()?;
-    let want = match std::env::var("SIDBASE_RATE").ok().and_then(|s| s.parse::<u32>().ok()) {
-        Some(r) => r,
-        None if cfg!(target_os = "linux") => 48000,
-        None => return Some(default),
+// default, where the chip can run at it (`config_at`). SIDBASE_RATE overrides on any
+// platform for odd hardware.
+fn pick_output_config(device: &cpal::Device) -> Result<cpal::SupportedStreamConfig, String> {
+    let default = device.default_output_config().map_err(|e| format!("no default output config: {e}"))?;
+    let own = default.sample_rate();
+    let asked = std::env::var("SIDBASE_RATE").ok().and_then(|s| s.parse::<u32>().ok())
+        .or(cfg!(target_os = "linux").then_some(48000));
+    let at = |rate| {
+        device
+            .supported_output_configs()
+            .ok()?
+            .filter(|c| {
+                c.channels() == default.channels()
+                    && c.sample_format() == default.sample_format()
+                    && c.min_sample_rate() <= rate
+                    && rate <= c.max_sample_rate()
+            })
+            .map(|c| c.with_sample_rate(rate))
+            .next()
     };
-    if default.sample_rate() == want {
-        return Some(default);
-    }
-    let at_want = device
-        .supported_output_configs()
-        .ok()?
-        .filter(|c| {
-            c.channels() == default.channels()
-                && c.sample_format() == default.sample_format()
-                && c.min_sample_rate() <= want
-                && want <= c.max_sample_rate()
-        })
-        .map(|c| c.with_sample_rate(want))
-        .next();
-    Some(at_want.unwrap_or(default))
+    config_at(own, default.clone(), asked, at)
+        .ok_or_else(|| format!("a sample rate of {own} Hz, where SIDbase plays at 8 to 192 kHz"))
+}
+
+// The rates the chip is let run at. reSIDfp's resampler builds its tables from the rate unchecked:
+// at 0, and from some 219 kHz up, clocking it reads outside them and the program crashes.
+const CHIP_RATES: std::ops::RangeInclusive<u32> = 8_000..=192_000;
+
+// What to open a device with, whose own config, at `own` Hz, is `default`: `at` the rate `asked`
+// for where the device has it, else its own -- or, where the chip cannot run at that, 48 kHz. That
+// is a DAC set to 352.8 or 384 kHz, and an interface's driver that answers 0 until something
+// streams on it, as Realtek's does. None where the device has not got 48 kHz either.
+fn config_at<C>(own: u32, default: C, asked: Option<u32>, at: impl FnOnce(u32) -> Option<C>) -> Option<C> {
+    let runs = CHIP_RATES.contains(&own);
+    let want = asked.filter(|r| CHIP_RATES.contains(r)).or((!runs).then_some(48000));
+    want.filter(|&r| r != own).and_then(at).or(runs.then_some(default))
 }
 
 // Low latency: a key heard in under 10 ms, a switch, off by default, kept with the editor's
@@ -5953,13 +5966,17 @@ pub fn key_delay() -> Option<f64> {
 // thread can tell one came while it was parked.
 static OUTPUT_DEVICE: Mutex<Option<String>> = Mutex::new(None);
 static OUTPUT_ASKS: AtomicU32 = AtomicU32::new(0);
-// The driver the output is reached through, 1 for an audio interface's own (`Driver`); the
-// interface driver asked for, None for the first; and those found when one was last opened --
-// listing loads each driver in turn and a program may hold one at a time, so the audio thread
-// lists them before it opens one, holding none.
+// The driver the output is reached through, 1 for an audio interface's own (`Driver`), and the
+// interface driver picked.
 static OUTPUT_DRIVER: AtomicU8 = AtomicU8::new(0);
 static INTERFACE_DEVICE: Mutex<Option<String>> = Mutex::new(None);
-static INTERFACE_LIST: Mutex<Vec<String>> = Mutex::new(Vec::new());
+// An interface's driver is its maker's own code, run in this program, which it can take down. So its
+// name stands in the file `DRIVER_MARK` says from just before it is loaded until its stream has held
+// for DRIVER_HOLDS: a run it ended leaves the name there for the next start to read. And which is
+// being opened, and since when: one that never answers holds the audio thread for good.
+static DRIVER_MARK: Mutex<Option<std::path::PathBuf>> = Mutex::new(None);
+static DRIVER_OPENING: Mutex<Option<(String, std::time::Instant)>> = Mutex::new(None);
+const DRIVER_HOLDS: std::time::Duration = std::time::Duration::from_secs(5);
 // Set by a stream whose device has gone, for the audio thread to open the output again.
 static OUTPUT_LOST: AtomicBool = AtomicBool::new(false);
 // How often the audio thread looks at the devices while a stream plays, where they are listed: for
@@ -5988,8 +6005,9 @@ pub enum Output {
     /// None opened yet, or none at all (`set_no_device`).
     None,
     /// `device` plays, its stream `channels` wide at `rate` Hz. `missing` is the device asked for
-    /// when no device had its name, and the system's default plays instead.
-    Open { device: String, channels: u16, rate: u32, missing: Option<String> },
+    /// when no device had its name, and the system's default plays instead. `refused` is the
+    /// interface driver picked when it did not open, and why: the system's audio plays instead.
+    Open { device: String, channels: u16, rate: u32, missing: Option<String>, refused: Option<(String, String)> },
     /// Nothing plays, and why.
     Failed(String),
 }
@@ -6053,13 +6071,14 @@ pub fn output_driver() -> Driver {
     if OUTPUT_DRIVER.load(Ordering::Relaxed) == 1 { Driver::Interface } else { Driver::System }
 }
 
-/// Play through the interface driver of this name (`interface_devices`), or the first for None, as
-/// `set_output_device` does among the system's devices; it opens the output again only while the
-/// output is reached through an interface's driver.
+/// Play through the interface driver of this name (`interface_devices`), as `set_output_device` does
+/// among the system's devices; it opens the output again only while the output is reached through an
+/// interface's driver. None, with such a driver asked for, is what settings saved before one had to be
+/// picked hold: the first that opens, which is the pick from then on.
 pub fn set_interface_device(name: Option<String>) {
     {
         let mut asked = INTERFACE_DEVICE.lock().unwrap();
-        let retry = matches!(&*OUTPUT.lock().unwrap(), Output::Open { missing: Some(_), .. } | Output::Failed(_));
+        let retry = matches!(&*OUTPUT.lock().unwrap(), Output::Open { refused: Some(_), .. } | Output::Failed(_));
         if *asked == name && !retry {
             return;
         }
@@ -6074,15 +6093,44 @@ pub fn set_interface_device(name: Option<String>) {
     }
 }
 
-/// The interface driver asked for, None for the first.
+/// The interface driver picked.
 pub fn interface_device() -> Option<String> {
     INTERFACE_DEVICE.lock().unwrap().clone()
 }
 
-/// The interface drivers found when the audio thread last opened one, by the names
-/// `set_interface_device` takes: one installed since is listed once one is opened again.
+/// The interface drivers installed, by the names `set_interface_device` takes, off the system's list
+/// of them: none is loaded for it, so one whose interface is switched off is listed as well. Asking
+/// can take a tenth of a second.
+#[cfg(windows)]
 pub fn interface_devices() -> Vec<String> {
-    INTERFACE_LIST.lock().unwrap().clone()
+    asio_sys::Asio::new().driver_names()
+}
+
+#[cfg(not(windows))]
+pub fn interface_devices() -> Vec<String> {
+    Vec::new()
+}
+
+/// The file an interface driver's name stands in while it opens and for a few seconds after, for the
+/// next start to read where the driver ended the program: set before `start`, and None as the program
+/// ends by itself, from when on the file is the caller's.
+pub fn set_driver_mark(file: Option<std::path::PathBuf>) {
+    *DRIVER_MARK.lock().unwrap() = file;
+}
+
+/// The interface driver being opened, and how long it has been: None once it has answered.
+pub fn driver_opening() -> Option<(String, std::time::Duration)> {
+    DRIVER_OPENING.lock().unwrap().as_ref().map(|(n, at)| (n.clone(), at.elapsed()))
+}
+
+// Nothing to do about a file that cannot be written: the driver is opened all the same.
+fn mark_driver(name: Option<&str>) {
+    if let Some(file) = &*DRIVER_MARK.lock().unwrap() {
+        let _ = match name {
+            Some(n) => std::fs::write(file, n),
+            None => std::fs::remove_file(file),
+        };
+    }
 }
 
 /// Write the sound to the two channels from `first`, counted from 0, and silence to the rest --
@@ -6176,7 +6224,8 @@ fn audio_thread() {
         // read before the name, so a switch landing between the two opens again
         let asks = OUTPUT_ASKS.load(Ordering::Acquire);
         let interface = output_driver() == Driver::Interface;
-        let name = if interface { INTERFACE_DEVICE.lock().unwrap().clone() } else { OUTPUT_DEVICE.lock().unwrap().clone() };
+        let pick = INTERFACE_DEVICE.lock().unwrap().clone();
+        let name = OUTPUT_DEVICE.lock().unwrap().clone();
         // start() staged the song's image before this thread spawned, and the callback adopts it
         // and runs its init on the first buffer. A stream opened again starts with no machine, so
         // the song is staged for it once more.
@@ -6191,12 +6240,20 @@ fn audio_thread() {
         KEY_DELAY.store(0, Ordering::Relaxed); // the old stream's figure says nothing of the new one
         SMALL_BUFFER.store(false, Ordering::Relaxed);
         OUTPUT_LOST.store(false, Ordering::Release); // what the last stream said is answered here
-        // An interface's driver has no default to follow, and listing the drivers loads each, so
-        // on one only the stream's own word that it is lost opens it again.
-        let watch = LISTS_OUTPUTS && !interface;
         let default = || host.default_output_device().and_then(|d| device_name(&d));
-        let then = watch.then(default).flatten();
-        let opened = if interface { open_interface(name.clone()) } else { open_output(&host, name.clone(), asked) };
+        let then = LISTS_OUTPUTS.then(default).flatten();
+        let (opened, on_interface) = match interface.then(|| open_interface(pick)) {
+            Some(Ok(open)) => (Ok(open), true),
+            Some(Err(refused)) => {
+                eprintln!("audio: {} did not open: {}; the system's audio plays instead", refused.0, refused.1);
+                (open_output(&host, name.clone(), asked, Some(refused)), false)
+            }
+            None => (open_output(&host, name.clone(), asked, None), false),
+        };
+        let mut marked = on_interface.then(std::time::Instant::now);
+        // An interface's driver has no default to follow, so on one only the stream's own word that
+        // it is lost opens it again.
+        let watch = LISTS_OUTPUTS && !on_interface;
         let (stream, out) = match opened {
             Ok((s, out)) => (Some(s), out),
             Err(e) => {
@@ -6207,7 +6264,13 @@ fn audio_thread() {
         *OUTPUT.lock().unwrap() = out.clone();
         OUTPUT_OPENS.fetch_add(1, Ordering::Release);
         while LOW_LATENCY.load(Ordering::Relaxed) == asked && OUTPUT_ASKS.load(Ordering::Acquire) == asks {
-            if !watch {
+            if let Some(at) = marked {
+                std::thread::park_timeout(DRIVER_HOLDS.saturating_sub(at.elapsed()));
+                if at.elapsed() >= DRIVER_HOLDS {
+                    mark_driver(None);
+                    marked = None;
+                }
+            } else if !watch {
                 std::thread::park();
             } else {
                 std::thread::park_timeout(OUTPUT_WATCH);
@@ -6222,43 +6285,83 @@ fn audio_thread() {
             }
         }
         drop(stream);
+        if marked.is_some() {
+            mark_driver(None);
+        }
     }
 }
 
-// Open the interface driver named `name` -- the first for None, or when no driver has that name --
-// at the buffer its own panel sets, the drivers listed for `interface_devices` first, while none
-// is held.
+// Open the interface driver picked, at the buffer its own panel sets, or say which did not open and
+// why. No other is loaded. With none picked, the first that opens is the pick from here on.
 #[cfg(windows)]
-fn open_interface(name: Option<String>) -> Result<(cpal::Stream, Output), String> {
-    let host = cpal::host_from_id(cpal::HostId::Asio).map_err(|e| format!("no interface drivers: {e}"))?;
-    let names = host.output_devices().map_err(|e| format!("the interface drivers could not be listed: {e}"))?;
-    *INTERFACE_LIST.lock().unwrap() = names.filter_map(|d| device_name(&d)).collect();
-    open_output(&host, name, false)
+fn open_interface(pick: Option<String>) -> Result<(cpal::Stream, Output), (String, String)> {
+    let first = pick.is_none();
+    let mut refused = ("An interface driver".to_owned(), "none is installed".to_owned());
+    for name in pick.map_or_else(interface_devices, |n| vec![n]) {
+        mark_driver(Some(&name));
+        *DRIVER_OPENING.lock().unwrap() = Some((name.clone(), std::time::Instant::now()));
+        let opened = open_driver(&name);
+        *DRIVER_OPENING.lock().unwrap() = None;
+        match opened {
+            Ok(open) => {
+                if first {
+                    INTERFACE_DEVICE.lock().unwrap().get_or_insert(name);
+                }
+                return Ok(open);
+            }
+            Err(why) => {
+                mark_driver(None);
+                refused = (name, why);
+            }
+        }
+    }
+    Err(refused)
+}
+
+#[cfg(windows)]
+fn open_driver(name: &str) -> Result<(cpal::Stream, Output), String> {
+    let host = cpal::host_from_id(cpal::HostId::Asio).map_err(|e| e.to_string())?;
+    let device = host.device_by_id(&cpal::DeviceId::new(cpal::HostId::Asio, name))
+        .ok_or("switched off, unplugged, or in use by another program")?;
+    open_device(&device, false)
 }
 
 #[cfg(not(windows))]
-fn open_interface(_: Option<String>) -> Result<(cpal::Stream, Output), String> {
-    Err("no interface drivers here".into())
+fn open_interface(pick: Option<String>) -> Result<(cpal::Stream, Output), (String, String)> {
+    Err((pick.unwrap_or_default(), "no interface drivers here".into()))
 }
 
 // Open the output device named `name` -- the system's default for None, or when no device has that
-// name -- on the small buffer when `small`, and start it playing.
-fn open_output(host: &cpal::Host, name: Option<String>, small: bool) -> Result<(cpal::Stream, Output), String> {
+// name -- on the small buffer when `small`, and start it playing. `refused`: the interface driver it
+// plays in place of.
+fn open_output(host: &cpal::Host, name: Option<String>, small: bool, refused: Option<(String, String)>) -> Result<(cpal::Stream, Output), String> {
     let found = name.as_deref().and_then(|n| host.output_devices().ok()?.find(|d| device_name(d).is_some_and(|d| d == n)));
     let missing = name.filter(|_| found.is_none());
     if let Some(n) = &missing {
         eprintln!("audio: no output device is named {n:?}; the system's default plays instead");
     }
-    let device = found.or_else(|| host.default_output_device()).ok_or("no default output device")?;
-    let supported = pick_output_config(&device).ok_or("no default output config")?;
+    // a failure names the device: the default is none the composer picked
+    let opened = found.or_else(|| host.default_output_device()).ok_or("no default output device".to_owned())
+        .and_then(|d| open_device(&d, small).map_err(|e| format!("{}: {e}", device_name(&d).unwrap_or_default())));
+    match (opened, refused) {
+        (Ok((stream, Output::Open { device, channels, rate, .. })), refused) =>
+            Ok((stream, Output::Open { device, channels, rate, missing, refused })),
+        (Err(e), Some((driver, why))) => Err(format!("{driver}: {why}; and {e}")),
+        (opened, _) => opened,
+    }
+}
+
+// Open `device`, on the small buffer when `small`, and start it playing.
+fn open_device(device: &cpal::Device, small: bool) -> Result<(cpal::Stream, Output), String> {
+    let supported = pick_output_config(device)?;
     let channels = supported.channels() as usize;
     // a device with no float output is offered at its widest integers
     let build = |cfg: &cpal::StreamConfig| match supported.sample_format() {
-        cpal::SampleFormat::F32 => Some(build_stream::<f32>(&device, cfg, channels)),
-        cpal::SampleFormat::I32 => Some(build_stream::<i32>(&device, cfg, channels)),
-        cpal::SampleFormat::I24 => Some(build_stream::<cpal::I24>(&device, cfg, channels)),
-        cpal::SampleFormat::I16 => Some(build_stream::<i16>(&device, cfg, channels)),
-        cpal::SampleFormat::U16 => Some(build_stream::<u16>(&device, cfg, channels)),
+        cpal::SampleFormat::F32 => Some(build_stream::<f32>(device, cfg, channels)),
+        cpal::SampleFormat::I32 => Some(build_stream::<i32>(device, cfg, channels)),
+        cpal::SampleFormat::I24 => Some(build_stream::<cpal::I24>(device, cfg, channels)),
+        cpal::SampleFormat::I16 => Some(build_stream::<i16>(device, cfg, channels)),
+        cpal::SampleFormat::U16 => Some(build_stream::<u16>(device, cfg, channels)),
         _ => None,
     };
     let mut cfg: cpal::StreamConfig = supported.clone().into();
@@ -6279,10 +6382,10 @@ fn open_output(host: &cpal::Host, name: Option<String>, small: bool) -> Result<(
     }
     let stream = stream.map_err(|e| format!("build stream failed: {e}"))?;
     stream.play().map_err(|e| format!("play failed: {e}"))?;
-    let device = device_name(&device).unwrap_or_default();
+    let device = device_name(device).unwrap_or_default();
     eprintln!("audio: {device}, {} Hz x{channels} channels, buffer {:?}", cfg.sample_rate, cfg.buffer_size);
     SMALL_BUFFER.store(matches!(cfg.buffer_size, cpal::BufferSize::Fixed(_)), Ordering::Relaxed);
-    Ok((stream, Output::Open { device, channels: channels as u16, rate: cfg.sample_rate, missing }))
+    Ok((stream, Output::Open { device, channels: channels as u16, rate: cfg.sample_rate, missing: None, refused: None }))
 }
 
 // The engine with no device (`set_no_device`): a buffer of 1536 frames at 48 kHz at a time, at

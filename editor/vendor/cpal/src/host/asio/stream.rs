@@ -968,7 +968,6 @@ impl Device {
             }
         };
         let driver_for_latency = driver.clone();
-        let asio_streams_for_event = driver.streams();
 
         // Debounce timer: wait for ASIO_EVENT_DEBOUNCE of silence after the most recent event
         // before delivering to the user. Exits when `timer_tx` is dropped, which happens when the
@@ -1018,10 +1017,11 @@ impl Device {
                 } => match msg {
                     sys::AsioMessageSelectors::kAsioSelectorSupported => {
                         // Signal which selectors this stream opts into.
+                        // SIDBASE LOCAL DIVERGENCE (2026-12-15, docs/DECISIONS.md): not
+                        // kAsioBufferSizeChange, as below.
                         matches!(
                             sys::AsioMessageSelectors::from_i64(value as i64),
-                            Some(sys::AsioMessageSelectors::kAsioBufferSizeChange)
-                                | Some(sys::AsioMessageSelectors::kAsioOverload)
+                            Some(sys::AsioMessageSelectors::kAsioOverload)
                         )
                     }
                     sys::AsioMessageSelectors::kAsioResetRequest => {
@@ -1066,20 +1066,18 @@ impl Device {
                         false
                     }
                     sys::AsioMessageSelectors::kAsioBufferSizeChange => {
-                        if value > 0 {
-                            let mut streams = asio_streams_for_event
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner());
-                            let stream = if is_input {
-                                streams.input.as_mut()
-                            } else {
-                                streams.output.as_mut()
-                            };
-                            if let Some(s) = stream {
-                                s.buffer_size = value;
-                            }
+                        // SIDBASE LOCAL DIVERGENCE (2026-12-15, docs/DECISIONS.md), as
+                        // RustAudio/cpal#1432 suggests: a reset, refused. 0.18.2 took the new size
+                        // for the stream's with the driver's buffers as they were made, and from
+                        // the next callback wrote past the end of every one that had grown, into
+                        // the program's heap. A driver told no asks for the reset itself.
+                        if StreamState::load(&state, Ordering::Acquire) != StreamState::Starting {
+                            let _ = timer_tx.send(Error::with_message(
+                                ErrorKind::StreamInvalidated,
+                                "Buffer size change was requested by the ASIO driver",
+                            ));
                         }
-                        true
+                        false
                     }
                     _ => false,
                 },

@@ -60,6 +60,15 @@ impl HostTrait for Host {
         Devices::new(self.asio.clone())
     }
 
+    // SIDBASE LOCAL DIVERGENCE (2026-12-15, docs/DECISIONS.md): that driver alone. The trait's own
+    // looks through `devices`, which loads every driver before it, and loading one runs its maker's
+    // code in this process.
+    fn device_by_id(&self, id: &DeviceId) -> Option<Self::Device> {
+        (id.host() == crate::platform::HostId::Asio)
+            .then(|| Device::by_name(&self.asio, id.id()))
+            .flatten()
+    }
+
     fn default_input_device(&self) -> Option<Self::Device> {
         // ASIO has no concept of a default device, so just use the first.
         self.input_devices().ok().and_then(|mut ds| ds.next())

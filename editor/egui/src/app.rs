@@ -1894,6 +1894,38 @@ fn midi_map_path() -> Option<std::path::PathBuf> {
     Some(base.join("sidbase").join("midi.txt"))
 }
 
+// Where the copies of songs kept against a crash are (recover.rs), and the driver marks beside them.
+fn recover_dir() -> Option<std::path::PathBuf> {
+    midi_map_path().map(|p| p.with_file_name("recover"))
+}
+
+// Before the audio starts: this run's place among the recovery copies, where sidcore keeps the name
+// of an interface driver while it opens, and the driver a run before ended on -- the one picked, or
+// any where settings saved before one had to be picked hold none. It is picked no more, so Windows
+// audio plays, and picking it again tries it again.
+fn start_session() -> (Option<Result<recover::Session, String>>, Option<String>) {
+    let Some(dir) = recover_dir() else { return (None, None) };
+    let session = recover::Session::start(&dir);
+    if let Ok(s) = &session {
+        sidcore::set_driver_mark(Some(s.driver_mark()));
+    }
+    let picked = sidcore::interface_device();
+    let closed_by = recover::drivers_left(&dir).into_iter().find(|d| picked.as_ref().is_none_or(|p| p == d));
+    if closed_by.is_some() {
+        sidcore::set_output_driver(sidcore::Driver::System);
+        sidcore::set_interface_device(None);
+        prefs_save();
+    }
+    (Some(session), closed_by)
+}
+
+// How long an interface driver may take to open before it is taken for one that never answers.
+const DRIVER_ANSWERS: std::time::Duration = std::time::Duration::from_secs(10);
+
+fn driver_silent() -> Option<String> {
+    sidcore::driver_opening().filter(|o| o.1 >= DRIVER_ANSWERS).map(|o| o.0)
+}
+
 fn midi_map_load() -> String {
     midi_map_path().and_then(|p| std::fs::read_to_string(p).ok()).unwrap_or_default()
 }
@@ -8250,9 +8282,12 @@ pub enum Msg {
     ClipKept,
     NoClipRoom,
     ClipsNotPasted,
-    // the output device Settings > Editor asks for (`Editor::output_poll`)
+    // the output device Preferences > Audio asks for (`Editor::output_poll`), and the interface driver
+    // picked there: one that did not open, and one that ended the last run or never answers
     OutputMissing,
     OutputFailed,
+    DriverRefused,
+    DriverClosed,
     InstanceNotStarted,
     // the window's OpenGL draws without the graphics card (main.rs, startup.rs)
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -8304,6 +8339,8 @@ impl Msg {
             Msg::ClipsNotPasted => "A03",
             Msg::OutputMissing => "D01",
             Msg::OutputFailed => "D02",
+            Msg::DriverRefused => "D03",
+            Msg::DriverClosed => "D04",
             Msg::InstanceNotStarted => "N01",
             Msg::SoftwareDrawing => "G01",
         }
@@ -11163,6 +11200,10 @@ pub struct Editor {
     outputs_look: Option<std::sync::mpsc::Receiver<(Vec<String>, Option<String>)>>,
     output_picker: bool,
     output_seen: u32,
+    // Interface driver chosen with no driver picked yet, Windows audio playing on until one is; and
+    // whether the status bar has told of the one being opened that does not answer.
+    driver_due: bool,
+    driver_told: bool,
     // Low latency's figure as last taken, and when (`key_delay`).
     key_delay_shown: Option<(f64, Option<f64>)>,
     // The Settings, MIDI and Export pages' help (`doc_panel`): which entry each has lit, and the
@@ -12034,14 +12075,15 @@ fn settings_switch(ui: &mut egui::Ui, row: &str, on: bool, text: &str) -> bool {
 fn output_says(o: &sidcore::Output) -> String {
     match o {
         sidcore::Output::None => String::new(),
-        sidcore::Output::Open { device, channels, rate, missing } => {
+        sidcore::Output::Open { channels, rate, missing, refused, .. } => {
             let wide = if *channels == 1 { "1 channel".to_owned() } else { format!("{channels} channels") };
             let what = format!("{wide} at {} kHz", *rate as f32 / 1000.0);
-            match missing {
-                // an interface's drivers have no default, and the first plays
-                Some(_) if sidcore::output_driver() == sidcore::Driver::Interface => format!("not found, so {device} plays: {what}"),
-                Some(_) => format!("not found, so the system's default plays: {what}"),
-                None => what,
+            if refused.is_some() {
+                format!("did not open, so Windows audio plays: {what}")
+            } else if missing.is_some() {
+                format!("not found, so the system's default plays: {what}")
+            } else {
+                what
             }
         }
         sidcore::Output::Failed(why) => format!("nothing plays: {why}"),
@@ -12052,6 +12094,7 @@ impl Editor {
     pub fn new() -> Self {
         // Before the audio starts: editor.txt says which device and buffer the stream opens with.
         prefs_load();
+        let (session, closed_by) = start_session();
         keys::load_file();
         // Load + push the built-in song and spin up the audio/scope threads.
         sidcore::start(sidcore::default_song());
@@ -12496,6 +12539,8 @@ impl Editor {
             outputs_look: None,
             output_picker: false,
             output_seen: 0,
+            driver_due: false,
+            driver_told: false,
             key_delay_shown: None,
             settings_doc: DocState::default(),
             midi_doc: DocState::default(),
@@ -12545,7 +12590,7 @@ impl Editor {
         // opens on a handful of bars and reads as "the song is tiny". ctrl+wheel from here.
         ed.lanes.px_per_beat = 12.0;
         ed.apply_ui_prefs(&std::mem::take(&mut *UI_PREFS_READ.lock().unwrap()));
-        ed.restore_left_behind();
+        ed.restore_left_behind(session, closed_by);
         ed.refresh();
         ed
     }
@@ -12753,10 +12798,14 @@ impl Editor {
     /// At start: this editor's copy of the song against a crash, and the newest copy an editor that
     /// did not close left behind, opened in place of the song SIDbase opens with -- unsaved, and
     /// saving to the song's own file where it had one. A copy that will not open
-    /// stays where it is, and the status bar says where.
-    fn restore_left_behind(&mut self) {
-        let Some(dir) = midi_map_path().map(|p| p.with_file_name("recover")) else { return };
-        match recover::Session::start(&dir) {
+    /// stays where it is, and the status bar says where. `closed_by` is the interface driver that
+    /// editor ended on, which the status bar has room for beside a song restored, and for nothing else.
+    fn restore_left_behind(&mut self, session: Option<Result<recover::Session, String>>, closed_by: Option<String>) {
+        if let Some(driver) = &closed_by {
+            self.say(Msg::DriverClosed, format!("{driver} was opening when SIDbase closed, so Windows audio plays (Preferences > Audio > Device)"));
+        }
+        let (Some(dir), Some(session)) = (recover_dir(), session) else { return };
+        match session {
             Ok(s) => self.recovery = Some(s),
             Err(e) => self.say(Msg::CopyNotWritten, format!("The recovery copy of the song cannot be written: {e}")),
         }
@@ -12784,7 +12833,10 @@ impl Editor {
             }
             None => {}
         }
-        self.say(Msg::Restored, format!("Restored {song} as it was at {when}, before SIDbase closed without saving it"));
+        match closed_by {
+            Some(driver) => self.say(Msg::DriverClosed, format!("{driver} was opening when SIDbase closed, so Windows audio plays. {song} is restored as it was at {when}")),
+            None => self.say(Msg::Restored, format!("Restored {song} as it was at {when}, before SIDbase closed without saving it")),
+        }
     }
 
     // Recording, which the copy against a crash waits out: a take running, or one ready on a playing
@@ -12826,10 +12878,13 @@ impl Editor {
         }
     }
 
-    /// At a clean exit -- the song saved, or the save question answered -- the copy goes.
+    /// At a clean exit -- the song saved, or the save question answered -- the copy goes. The name of
+    /// an interface driver that never answered stays, for the next start to leave it alone.
     pub fn end_recovery(&mut self) {
+        let silent = driver_silent().is_some();
+        sidcore::set_driver_mark(None);
         if let Some(r) = self.recovery.take() {
-            r.end();
+            r.end(silent);
         }
     }
 
@@ -15032,16 +15087,16 @@ impl Editor {
         }
     }
 
-    // Look for the output devices on a thread, as asking can take a tenth of a second, and repaint
-    // when the answer is in; a look under way is left to finish.
-    fn look_outputs(&mut self, ctx: &egui::Context) {
+    // Look for the output devices, or the interface drivers, on a thread, as asking can take a tenth
+    // of a second, and repaint when the answer is in; a look under way is left to finish.
+    fn look_outputs(&mut self, ctx: &egui::Context, interface: bool) {
         if self.outputs_look.is_some() {
             return;
         }
         let (tx, rx) = std::sync::mpsc::channel();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let _ = tx.send(sidcore::output_devices());
+            let _ = tx.send(if interface { (sidcore::interface_devices(), None) } else { sidcore::output_devices() });
             ctx.request_repaint();
         });
         self.outputs_look = Some(rx);
@@ -15049,8 +15104,14 @@ impl Editor {
 
     // Each time the audio thread has opened an output, or failed to: a device asked for that is
     // not there, or nothing playing at all, is a message that stays, and the device asked for
-    // playing takes it away.
+    // playing takes it away. And once, of an interface driver that does not answer as it opens: the
+    // audio thread waits for it for good, so only another start plays anything.
     fn output_poll(&mut self) {
+        let silent = driver_silent();
+        if let (Some(driver), false) = (&silent, self.driver_told) {
+            self.say(Msg::DriverClosed, format!("{driver} does not answer, so nothing plays. Close SIDbase and start it again, and Windows audio plays"));
+        }
+        self.driver_told = silent.is_some();
         let (out, opens) = sidcore::output();
         if opens == self.output_seen {
             return;
@@ -15059,11 +15120,18 @@ impl Editor {
         // the stream can open again by itself, on a device the list has not got or another default
         (self.outputs, self.outputs_look) = (None, None);
         match out {
-            sidcore::Output::Open { device, missing: Some(name), .. } => {
-                let instead = if sidcore::output_driver() == sidcore::Driver::Interface { device } else { "the system's default device".to_owned() };
-                self.say(Msg::OutputMissing, format!("{name} was not found, so {instead} plays (Preferences > Audio > Device)"))
+            sidcore::Output::Open { refused: Some((driver, why)), .. } =>
+                self.say(Msg::DriverRefused, format!("{driver} did not open, so Windows audio plays: {why} (Preferences > Audio > Device)")),
+            sidcore::Output::Open { missing: Some(name), .. } =>
+                self.say(Msg::OutputMissing, format!("{name} was not found, so the system's default device plays (Preferences > Audio > Device)")),
+            sidcore::Output::Open { .. } => {
+                self.worked(&[Msg::OutputMissing, Msg::OutputFailed, Msg::DriverRefused]);
+                if sidcore::output_driver() == sidcore::Driver::Interface {
+                    self.worked(&[Msg::DriverClosed]);
+                    // the pick can be the audio thread's, off settings that held none
+                    prefs_save();
+                }
             }
-            sidcore::Output::Open { .. } => self.worked(&[Msg::OutputMissing, Msg::OutputFailed]),
             sidcore::Output::Failed(why) => self.say(Msg::OutputFailed, format!("Nothing plays: the output could not be opened: {why}")),
             sidcore::Output::None => {}
         }
@@ -22856,27 +22924,33 @@ impl Editor {
             .spacing([16.0, 8.0])
             .show(ui, |ui| {
                 // Windows' own audio, or an audio interface's own driver, which Windows alone has
-                // beside its own: kept in editor.txt with the device.
+                // beside its own: kept in editor.txt with the device. A driver runs its maker's code in
+                // this program, so none is loaded but the one picked, and until one is nothing changes.
+                let mut interface = self.driver_due || sidcore::output_driver() == sidcore::Driver::Interface;
                 if sidcore::interface_drivers() {
                     rows.label(ui, "Driver");
-                    let was = (sidcore::output_driver() == sidcore::Driver::Interface) as usize;
+                    let was = interface as usize;
                     let mut pick = was;
                     Segmented::new(&mut pick, &["Windows audio", "Interface driver"]).show(ui, pal);
                     if pick != was {
-                        sidcore::set_output_driver(if pick == 1 { sidcore::Driver::Interface } else { sidcore::Driver::System });
-                        prefs_save();
+                        interface = pick == 1;
+                        self.driver_due = interface && sidcore::interface_device().is_none();
+                        if !self.driver_due {
+                            sidcore::set_output_driver(if interface { sidcore::Driver::Interface } else { sidcore::Driver::System });
+                            prefs_save();
+                        }
+                        (self.outputs, self.outputs_look) = (None, None); // the other driver's devices
                     }
                     ui.end_row();
                 }
 
                 rows.label(ui, "Device");
                 // This computer's sound, not the song's, so kept in editor.txt with the output
-                // below. The system's devices are looked for when the page first shows and each
-                // time the list opens; an interface's drivers were listed as one was opened.
-                let interface = sidcore::output_driver() == sidcore::Driver::Interface;
+                // below. The devices are looked for when the page first shows and each time the
+                // list opens.
                 let lists = sidcore::lists_output_devices();
-                if lists && !interface && self.outputs.is_none() {
-                    self.look_outputs(ui.ctx());
+                if lists && self.outputs.is_none() {
+                    self.look_outputs(ui.ctx(), interface);
                 }
                 match self.outputs_look.as_ref().map(|rx| rx.try_recv()) {
                     Some(Ok(found)) => {
@@ -22892,19 +22966,14 @@ impl Editor {
                 }
                 let (open, _) = sidcore::output();
                 let asked = if interface { sidcore::interface_device() } else { sidcore::output_device() };
-                let (found, default) = if interface { (sidcore::interface_devices(), None) } else { self.outputs.clone().unwrap_or_default() };
+                let (found, default) = self.outputs.clone().unwrap_or_default();
                 let system = default.map_or("System default".to_owned(), |d| format!("System default ({d})"));
-                // an interface's drivers have no default: with none asked for, the first plays
-                let first = match &open {
-                    sidcore::Output::Open { device, .. } => device.clone(),
-                    _ => "none".to_owned(),
-                };
                 // a device kept from before that the last look did not find
-                let gone = asked.clone().filter(|a| (interface || self.outputs.is_some()) && !found.contains(a));
+                let gone = asked.clone().filter(|a| self.outputs.is_some() && !found.contains(a));
                 let shown = |n: &Option<String>| match n {
-                    None if interface => first.clone(),
+                    None if interface => "Pick yours".to_owned(), // a driver has no default
                     None => system.clone(),
-                    Some(n) if gone.as_ref() == Some(n) => format!("{n} (not plugged in)"),
+                    Some(n) if gone.as_ref() == Some(n) => format!("{n} ({})", if interface { "not installed" } else { "not plugged in" }),
                     Some(n) => n.clone(),
                 };
                 let mut chosen = None;
@@ -22925,14 +22994,14 @@ impl Editor {
                                 }
                             });
                         let listing = list.inner.is_some();
-                        if listing && !self.output_picker && !interface {
-                            self.look_outputs(ui.ctx());
+                        if listing && !self.output_picker {
+                            self.look_outputs(ui.ctx(), interface);
                         }
                         self.output_picker = listing;
                     } else {
                         ui.label(&system);
                     }
-                    let status = output_says(&open);
+                    let status = if self.driver_due { "Windows audio plays until then".to_owned() } else { output_says(&open) };
                     ui.label(egui::RichText::new(status).color(pal.text_dim).size(egui_daw::ts(11.0)));
                     if !lists {
                         let says = "the computer's sound settings choose the device";
@@ -22942,6 +23011,8 @@ impl Editor {
                 if let Some(n) = chosen {
                     if interface {
                         sidcore::set_interface_device(n);
+                        sidcore::set_output_driver(sidcore::Driver::Interface);
+                        self.driver_due = false;
                     } else {
                         sidcore::set_output_device(n);
                     }
@@ -22995,10 +23066,11 @@ impl Editor {
                     .map_or(String::new(), |d| format!("a key is heard after about {:.0} ms", d * 1e3));
                 // An interface's driver plays at the buffer its own panel sets, which many keep for
                 // every program once one has asked for another, so none is asked for.
-                if interface {
+                let panel = !self.driver_due && interface && matches!(&open, sidcore::Output::Open { refused: None, .. });
+                if panel {
                     heard += if heard.is_empty() { "the driver's own panel sets the buffer" } else { "; the driver's own panel sets the buffer" };
                 }
-                let on = ui.add_enabled_ui(!interface, |ui| settings_switch(ui, "Low latency", sidcore::low_latency(), &heard)).inner;
+                let on = ui.add_enabled_ui(!panel, |ui| settings_switch(ui, "Low latency", sidcore::low_latency(), &heard)).inner;
                 if on != sidcore::low_latency() {
                     sidcore::set_low_latency(on);
                     prefs_save();

@@ -1338,7 +1338,7 @@ fn find_drives() -> mpsc::Receiver<(Vec<(String, PathBuf)>, Vec<(String, PathBuf
     rx
 }
 
-// The folders a GTK file manager keeps as bookmarks: `file:///home/me/My%20songs songs` a line.
+// The folders a GTK file manager keeps as bookmarks: `file:///data/My%20songs songs` a line.
 fn bookmarks(home: &Path) -> Vec<(String, PathBuf)> {
     let Ok(text) = std::fs::read_to_string(home.join(".config/gtk-3.0/bookmarks")) else { return Vec::new() };
     text.lines().filter_map(|l| {

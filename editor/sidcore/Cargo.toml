@@ -17,9 +17,11 @@ serde_json = "1"
 
 # Windows builds take cpal's host for audio interfaces' own drivers too: asio-sys builds it against
 # Steinberg's SDK (GPLv3), fetched at build time unless CPAL_ASIO_DIR names a copy, with libclang
-# (LIBCLANG_PATH).
+# (LIBCLANG_PATH). Named here as well, at cpal's version of it, for the one thing cpal does not
+# offer: the installed drivers' names with none of them loaded.
 [target.'cfg(windows)'.dependencies]
 cpal = { version = "0.18", features = ["asio"] }
+asio-sys = "0.4"
 
 [build-dependencies]
 cc = "1"

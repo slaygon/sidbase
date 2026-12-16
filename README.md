@@ -14,6 +14,14 @@ SID Factory II and SID-Wizard can be imported to go on working on them here.
 - Home page: https://sidbase.music/
 - Help and community: https://slay.radio/sidbase
 
+## Installing  
+
+* **macOs**:
+  - Terminal: `curl -fsSL https://sidbase.music/install.sh | sh`
+  - Package: https://sidbase.music/download/sidbase-0.6.6.dmg
+* **Windows**: https://sidbase.music/download/sidbase-0.6.6-windows-amd64.exe
+* **Linux**: `curl -fsSL https://sidbase.music/install.sh | sh`
+
 ## Building
 
 SIDbase is written in Rust, with the SID emulation in C++. With a Rust toolchain
@@ -69,6 +77,26 @@ Logo: TALENT of Censor Design.
 Cheerleader: Erika 'ziona' Wittmann.
 
 SIDbase uses reSIDfp by Antti S. Lankila and Leandro Nini, based on reSID by Dag Lem.
+
+## Changes
+
+Changes in 0.6.6:
+
+- Errors in the documentation with regard to SID write order, specifically in SID-Wizard fixed (Thanks Hermit!)
+- SIDbase will now start even when there is no hardware render path available on Linux
+- Start-up messages now attempt to guide you when SIDbase does not start
+- Binary files are now stripped of symbols, making them smaller (lin: 46>30MB, win: 31>28, mac: 60>42)
+- There are now a few new fields in the .sid JSON manifest to calculate beats for a song: clock: { beat_ticks, beats_per_bar, counter }, where counter points to an address
+- A crash occurred sometimes when a new image was created for playback - This is now hopefully fixed
+- BND lines sometimes ran away uncontrolled. They no longer should.
+- Exception code: 0xc0000005, offset 0x00000000013bdd27 crash on certain ASIO configurations fixed
+- Windows: SIDbase now loads only the interface driver you pick, and Windows audio plays whenever that one can't
+
+Changes in 0.6.5:
+
+- .sid exports now set the correct freepages flags
+- Generated frequency table is now generated in-place instead of outside the music blob
+- BND lines did not work properly on some instruments - This is now fixed
 
 ## License
 

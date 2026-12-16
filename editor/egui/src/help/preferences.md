@@ -71,9 +71,13 @@ A named arpeggio stays in the song's chord library, the Arp lane's list, until d
 
 ### Driver
 
-On Windows. **Windows audio** plays through Windows' own mixer, as other programs do, following its default device; **Interface driver** through an audio interface's own driver, for a lower latency. **Device** then lists the interface drivers installed, one playing at a time.
+On Windows. **Windows audio** plays through Windows' own mixer, as other programs do, following its default device; **Interface driver** through an audio interface's own driver, for a lower latency. Pick yours under **Device**: SIDbase loads no other, and Windows audio plays on until you do.
 
-An interface driver plays at the buffer its own control panel sets: the editor never asks for another, since many drivers keep what a program asks and hand it to every other program. Not every driver takes two programs at once: picked while another holds it, nothing plays ([D02](errors.md#d02-nothing-plays)). Switching it stops the song.
+An interface driver plays at the buffer its own control panel sets: the editor never asks for another, since many drivers keep what a program asks and hand it to every other program. Switching it stops the song.
+
+Windows audio plays in its place when the driver:
+- does not open, most often because the interface is switched off or another program holds it ([D03](errors.md#d03-interface-driver-not-opened));
+- closed SIDbase the last time it opened ([D04](errors.md#d04-interface-driver-closed-sidbase)).
 
 ### Device
 
@@ -81,7 +85,7 @@ An interface driver plays at the buffer its own control panel sets: the editor n
 
 Opening the list looks for devices again. One picked that is missing at the start, or taken away while it plays, is listed as *not plugged in*, with [D01](errors.md#d01-output-device-not-found) in the status bar, and the default plays until it is back. Switching it stops the song, and so does the editor moving to another device itself.
 
-With **Interface driver**, the list holds the drivers, with no system default: the first plays until one is picked, and one picked but missing is *not plugged in* while the first plays. Drivers are looked for as one opens, so one installed meanwhile shows once **Interface driver** is picked again.
+With **Interface driver**, the list holds every driver installed, whether its interface is switched on or not.
 
 On Linux there is no list: the sound system's own settings choose each program's device, SIDbase's too, and opening one behind its back would take it from every other program.
 

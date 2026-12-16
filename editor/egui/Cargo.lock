@@ -276,8 +276,6 @@ dependencies = [
 [[package]]
 name = "asio-sys"
 version = "0.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "477f1cf5b65679fc2e5422af426f87becba79d1cfa2cd77eff3433e36c8021b9"
 dependencies = [
  "bindgen",
  "cc",
@@ -3535,7 +3533,7 @@ checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 
 [[package]]
 name = "sidbase"
-version = "0.6.5"
+version = "0.6.6"
 dependencies = [
  "block2 0.6.2",
  "chrono",
@@ -3561,6 +3559,7 @@ dependencies = [
 name = "sidcore"
 version = "0.1.0"
 dependencies = [
+ "asio-sys",
  "cc",
  "cpal",
  "flacenc",

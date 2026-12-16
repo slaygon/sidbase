@@ -7,6 +7,10 @@
 // The operating system lets go of the lock however the process ends, a crash included, so a copy
 // whose lock can be taken is one no editor is keeping. The copy is written on a thread of its own:
 // serialising a long song takes milliseconds in the debug build, the clone handed over microseconds.
+//
+// An interface's driver that ends the editor is told the same way: sidcore keeps its name in a file
+// beside the copy while it opens (`sidcore::set_driver_mark`), so a name left there is the driver the
+// editor was opening as it ended.
 
 use std::fs::File;
 use std::path::{Path, PathBuf};
@@ -15,9 +19,9 @@ use std::time::SystemTime;
 
 use sidcore::song::Song;
 
-// The files a copy is made of, by extension: the song, the song's own file's path, the lock, and the
-// two written beside their places before they are renamed into them.
-const FILES: [&str; 5] = ["sidbase", "path", "lock", "sidbase.tmp", "path.tmp"];
+// The files a copy is made of, by extension: the song, the song's own file's path, the lock, the
+// two written beside their places before they are renamed into them, and the driver being opened.
+const FILES: [&str; 6] = ["sidbase", "path", "lock", "sidbase.tmp", "path.tmp", "driver"];
 
 /// A copy an editor that is no longer running left behind.
 pub struct LeftBehind {
@@ -35,6 +39,26 @@ impl LeftBehind {
     }
 }
 
+// Whether an editor still running keeps `stem`: it holds its lock.
+fn running(stem: &Path) -> bool {
+    let lock = File::options().read(true).write(true).open(stem.with_extension("lock"));
+    lock.is_ok_and(|f| f.try_lock().is_err())
+}
+
+/// The interface drivers that editors no longer running were opening as they ended. Each is told
+/// once: its file goes.
+pub fn drivers_left(dir: &Path) -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };
+    entries.flatten().map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x == "driver") && !running(&p.with_extension("")))
+        .filter_map(|p| {
+            let name = std::fs::read_to_string(&p).ok();
+            let _ = std::fs::remove_file(&p);
+            name
+        })
+        .collect()
+}
+
 /// The copies left behind in `dir`, the newest first. What an editor that ended with nothing unsaved
 /// left -- its lock alone -- is taken away on the way.
 pub fn left_behind(dir: &Path) -> Vec<LeftBehind> {
@@ -47,9 +71,8 @@ pub fn left_behind(dir: &Path) -> Vec<LeftBehind> {
     stems.dedup();
     let mut out = Vec::new();
     for stem in stems {
-        let lock = File::options().read(true).write(true).open(stem.with_extension("lock"));
-        if lock.as_ref().is_ok_and(|f| f.try_lock().is_err()) {
-            continue; // an editor still running holds it
+        if running(&stem) {
+            continue;
         }
         match std::fs::metadata(stem.with_extension("sidbase")).and_then(|m| m.modified()) {
             Ok(when) => {
@@ -97,6 +120,11 @@ impl Session {
         Ok(Session { stem, _lock: lock, jobs: Some(jobs), results, worker: Some(worker), kept: false, failing: false })
     }
 
+    /// Where sidcore keeps the name of the interface driver it is opening.
+    pub fn driver_mark(&self) -> PathBuf {
+        self.stem.with_extension("driver")
+    }
+
     /// Keep `song` as the copy, with the file's `ui` and `import` fields, and the song's own file.
     pub fn keep(&mut self, song: Song, ui: Option<serde_json::Value>, import: Option<sidcore::import::Record>, from: Option<PathBuf>) {
         if let Some(jobs) = &self.jobs {
@@ -137,13 +165,14 @@ impl Session {
         (std::mem::replace(&mut self.failing, r.is_err()) != r.is_err()).then_some(r)
     }
 
-    /// A clean exit: the copy and the lock go, once the thread has written what it was given.
-    pub fn end(mut self) {
+    /// A clean exit: the copy and the lock go, once the thread has written what it was given -- and
+    /// the driver's name, unless the driver never answered, which the next start is to read.
+    pub fn end(mut self, driver_silent: bool) {
         drop(self.jobs.take());
         if let Some(w) = self.worker.take() {
             let _ = w.join();
         }
-        remove(&self.stem, &FILES);
+        remove(&self.stem, if driver_silent { &FILES[..FILES.len() - 1] } else { &FILES });
     }
 }
 

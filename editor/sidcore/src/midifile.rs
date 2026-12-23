@@ -202,7 +202,7 @@ fn arp_chord(song: &Song, lane: usize) -> Vec<i8> {
     chord_of(&cells.iter().enumerate().skip(rp).map(|(k, &c)| (c, l.step_fixed(lo + k))).collect::<Vec<_>>())
 }
 
-// What the player played, frame by frame from the top: each frame's place on the time line (its
+// What the player played, frame by frame from the first tick: each frame's place on the time line (its
 // tick plus how far into the tick it is), and each voice's frequency and envelope level at its end.
 struct Played {
     at: Vec<f64>,
@@ -217,6 +217,7 @@ fn play(song: &Song, end: u32) -> Result<Played, String> {
         _ => return Err("the player has no frequency to read".into()),
     };
     let (mut tick_of, mut freq, mut writes) = (Vec::new(), Vec::new(), Vec::new());
+    m.to_tick();
     // as `slides::Pass` stops: at the song's wrap, the end, or 20 minutes of a single-speed song
     while tick_of.len() < 60_000 {
         m.play_frame();

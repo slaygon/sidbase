@@ -41,6 +41,9 @@ pub mod spectrum;
 pub mod still;
 pub mod takeheard;
 pub mod tempo;
+pub mod usbsid;
+mod board;
+pub use board::{board_sid, board_state, close_board, hear_emulation, look_board, set_board_sid, set_hear_emulation, State as BoardState};
 use history::History;
 // How many states the undo history keeps.
 pub use history::MAX_STATES as HISTORY_STATES;
@@ -133,6 +136,23 @@ pub mod sidfp {
 
     pub struct Sid {
         h: *mut c_void,
+        tap: Option<std::sync::Arc<std::sync::Mutex<Tap>>>,
+    }
+
+    /// What a chip was told and when, for real hardware that is to hear the same: each write on the
+    /// cycle it landed on, counted from when the tap was set, and each reset.
+    #[derive(Default)]
+    pub struct Tap {
+        pub cycles: u64,
+        pub events: Vec<TapEvent>,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum TapEvent {
+        Write { at: u64, reg: u8, val: u8 },
+        Reset { at: u64 },
+        /// `Sid::env_resync`: the emulation's own, which no write can do to a real chip.
+        Resync { at: u64, voice: u8 },
     }
 
     impl Sid {
@@ -141,7 +161,7 @@ pub mod sidfp {
         // leakage_for) so every SID this process makes -- audio, the three scope
         // instances, the probes -- models the same chip, and the noise is NOISE_LEVEL's.
         pub fn new() -> Self {
-            let mut s = Sid { h: unsafe { sidfp_new() } };
+            let mut s = Sid { h: unsafe { sidfp_new() }, tap: None };
             s.set_noise_level(NOISE_LEVEL);
             s.set_model(super::SID_MODEL.load(std::sync::atomic::Ordering::Relaxed));
             s
@@ -173,10 +193,26 @@ pub mod sidfp {
 
         pub fn reset(&mut self) {
             unsafe { sidfp_reset(self.h) };
+            if let Some(t) = &self.tap {
+                let mut t = t.lock().unwrap();
+                let at = t.cycles;
+                t.events.push(TapEvent::Reset { at });
+            }
         }
 
         pub fn write(&mut self, reg: u8, val: u8) {
             unsafe { sidfp_write(self.h, reg as c_int, val) };
+            if let Some(t) = &self.tap {
+                let mut t = t.lock().unwrap();
+                let at = t.cycles;
+                t.events.push(TapEvent::Write { at, reg, val });
+            }
+        }
+
+        /// Keep what this chip is told in `tap`, or stop keeping it; the tap it kept before is
+        /// returned.
+        pub fn set_tap(&mut self, tap: Option<std::sync::Arc<std::sync::Mutex<Tap>>>) -> Option<std::sync::Arc<std::sync::Mutex<Tap>>> {
+            std::mem::replace(&mut self.tap, tap)
         }
 
         // A register read as the 6510 makes one: OSC3 ($1b) and ENV3 ($1c) off voice 3. Only a
@@ -216,6 +252,9 @@ pub mod sidfp {
         // not bound its output to buf.len(), so the caller must cap `cycles` so the
         // produced count fits (see max_cycles at the call sites).
         pub fn clock(&mut self, cycles: u32, buf: &mut [i16]) -> usize {
+            if let Some(t) = &self.tap {
+                t.lock().unwrap().cycles += cycles as u64;
+            }
             unsafe { sidfp_clock(self.h, cycles, buf.as_mut_ptr(), buf.len() as c_int) as usize }
         }
 
@@ -262,6 +301,11 @@ pub mod sidfp {
         // note's way past the ADSR delay bug (see `drain_live`). Emulator-only by construction.
         pub fn env_resync(&mut self, v: usize) {
             unsafe { sidfp_env_resync(self.h, v as c_int) }
+            if let Some(t) = &self.tap {
+                let mut t = t.lock().unwrap();
+                let at = t.cycles;
+                t.events.push(TapEvent::Resync { at, voice: v as u8 });
+            }
         }
 
         pub fn osc_phase(&self, v: usize) -> u32 {
@@ -335,7 +379,7 @@ static HISTORY: Mutex<Option<History<Song>>> = Mutex::new(None);
 //
 // There is no second player to keep in step with it, so what the composer hears is what the
 // composer ships, to the cycle.
-use crate::edpack3::{Preview, Tables, PREVIEW_PLAYER_ADDR};
+use crate::edpack3::{Preview, RunUp, Tables, There, PREVIEW_PLAYER_ADDR};
 use crate::pack3::{image::Image3, Opts};
 
 // The image the audio thread should adopt: rebuilt off the audio thread on every edit (about 1
@@ -408,6 +452,9 @@ const CYCLES_PER_RASTER: u32 = 63; // PAL rasterline
 static TRANSPORT: AtomicU8 = AtomicU8::new(0);
 // request the audio thread to re-init the player at a callback boundary
 static RESET: AtomicBool = AtomicBool::new(false);
+// ...and the tick the rewound machine stands on: 0 for a Stop, where the song was for a Pause, the loop's
+// start for the loop's end. Every writer of RESET writes it too, so none can inherit another's.
+static RESET_TICK: AtomicU32 = AtomicU32::new(0);
 static HUSH: AtomicBool = AtomicBool::new(false); // stop/pause: gate off every voice once (kill lingering sustain)
 // request a hard chip reset + warm-up (the Reset Chip button). Play/stop/seek deliberately
 // do not reset the emulated SID -- only this does, so its noise LFSR / DC stay warm and the
@@ -449,6 +496,18 @@ static TABLE_PUSH: AtomicBool = AtomicBool::new(false);
 // plus in-flight state, and the index is what inverts a tick into one.
 static SEEK_REQ: AtomicBool = AtomicBool::new(false);
 static SEEK_TICK: AtomicU32 = AtomicU32::new(0);
+// What the song played to a jump's tick leaves the player, for the callback to take over with the jump.
+// Worked out on the thread that asks, from the staged image: playing a song silently to its end takes
+// 4 ms, 15 for the longest and 90 for one at eight calls a frame, which no buffer can wait for. The
+// run is kept (`RUN_UP`, with the `IMAGE_GEN` it played), so the next jump on the same image costs
+// only what lies past it.
+static THERE: Mutex<Option<There>> = Mutex::new(None);
+static RUN_UP: Mutex<Option<(u32, RunUp)>> = Mutex::new(None);
+// The transport was put somewhere while it stood still: the Play from there brings `THERE`, off the image
+// it plays, since an edit made meanwhile is in it.
+static JUMPED: AtomicBool = AtomicBool::new(false);
+// The voices the staged image holds (`preview_held`).
+static STAGED_HELD: AtomicU8 = AtomicU8::new(0);
 // Synced DAW loop, as the two absolute ticks the host acts on: at CYCLE_END_TICK, seek to
 // CYCLE_BACK_TICK. `loop_a` is where play starts and never reaches the player at all. The loop
 // is the host's, not the player's: a host that owns the transport does it as a seek, which is
@@ -1299,11 +1358,10 @@ fn count_in() {
         return;
     }
     if let Some(c) = count_in_clicks(&song, from, ticks) {
-        // the transport seated where the count-in's machine was: paused inside a tick, it would
-        // begin the take's step after what is left of that tick instead of after a seat's lead-in
-        if from > 0 {
-            seek(from);
-        }
+        // the transport seated where the count-in's machine was: paused inside a tick, or ahead of the
+        // song's first, it would begin the take's step after what is left there instead of after a
+        // seat's lead-in
+        seek(from);
         COUNT_LEFT.store(c.clicks.len() as u32, Ordering::Relaxed);
         *COUNT_IN.lock().unwrap() = Some(c);
         COUNTING.store(true, Ordering::Relaxed);
@@ -1322,7 +1380,7 @@ fn count_in_clicks(song: &Song, from: u32, ticks: u32) -> Option<CountIn> {
     o.exact_bends = false; // the tempo is all a count-in asks of the image (`stage_image`)
     let mut m = Preview::for_song(song, &o).ok()?;
     m.set_loop(song.loop_on.then_some((song.loop_r, song.loop_b)));
-    m.seek(from).ok()?;
+    m.jump(from).ok()?;
     let (beat, bar) = (song.params.beat_ticks.max(1) as u32, song.params.time_sig[0].max(1) as u32);
     let calls = m.img.packed.multi.max(1) as u32;
     // where each step from the take's begins, in calls from the seat
@@ -1831,9 +1889,6 @@ static NDL_ROOM: AtomicU8 = AtomicU8::new(0);
 // The calls a frame of the last image staged (`Packed::multi`): under the Instruments multispeed the
 // least common multiple of the voices' rates and the instruments' own lane rates.
 static STAGED_CALLS: AtomicU8 = AtomicU8::new(1);
-// Whether the last image staged runs an effect on a tick's own frame (`RT_SKIP 0`: Effects on tick 0,
-// or the CensorEd compat axes), where `RT_SKIP 1` skips it.
-static STAGED_FX_TICK0: AtomicBool = AtomicBool::new(false);
 // The cutoff commands whose move wraps a jump (`Packed::cut_wraps`), as the last image staged found them.
 static CUT_WRAPS: std::sync::Mutex<Vec<pack3::CutWrap>> = std::sync::Mutex::new(Vec::new());
 
@@ -1870,6 +1925,7 @@ pub fn with_origin(mut save: SaveFile, text: &str) -> SaveFile {
             pack3::Family::Gt => song::ORIGIN_GT,
             pack3::Family::Sf2 => song::ORIGIN_SF2,
             pack3::Family::Censored => song::ORIGIN_NATIVE,
+            pack3::Family::Sw => song::ORIGIN_SW,
         };
         if save.params.filter_law == 0 {
             save.params.filter_law = 1;
@@ -1904,6 +1960,11 @@ pub fn start(song: Song) {
 /// It climbs the packer's retry ladder, because `image::build` does: a song the export accepts is
 /// a song the preview accepts, which is the other half of "one image".
 fn stage_image(song: &Song) {
+    stage_image_for(song, TRANSPORT.load(Ordering::Relaxed) == 1);
+}
+
+// ...for a transport that plays or does not: `play` stages its image just before it starts.
+fn stage_image_for(song: &Song, playing: bool) {
     let gen = STAGED.fetch_add(1, Ordering::Relaxed) + 1;
     // every song the transport can play comes through here: a load, an edit, an undo
     metro::set_meter(song.params.beat_ticks, song.params.time_sig[0]);
@@ -1942,7 +2003,7 @@ fn stage_image(song: &Song) {
     // image: off the playing transport, and while the song plays with a voice held -- a take's, an R
     // voice, or one the keys play on with no clip, which plays as in a take. Song playback otherwise
     // plays the export's image, with an instrument a key played and no note places beside it.
-    let live = TRANSPORT.load(Ordering::Relaxed) != 1 || held != 0;
+    let live = !playing || held != 0;
     STAGED_LIVE.store(live, Ordering::Relaxed);
     if live {
         o.live_tie = LEGATO.load(Ordering::Relaxed) != 0;
@@ -1979,8 +2040,8 @@ fn stage_image(song: &Song) {
     match r {
         Ok(img) => {
             NDL_ROOM.store(img.packed.ndl_room.min(7) as u8, Ordering::Relaxed);
+            STAGED_HELD.store(held, Ordering::Relaxed);
             STAGED_CALLS.store(img.packed.multi.max(1), Ordering::Relaxed);
-            STAGED_FX_TICK0.store(img.packed.axes.rt_skip0 || img.packed.axes.compat, Ordering::Relaxed);
             if let Ok(mut g) = CUT_WRAPS.lock() {
                 *g = img.packed.cut_wraps.clone();
             }
@@ -2026,9 +2087,13 @@ fn stage_image(song: &Song) {
 /// Rebuild from whatever the live song now is. Call after any mutation, with the SONG lock
 /// released -- a std Mutex is not reentrant.
 fn restage() {
+    restage_for(TRANSPORT.load(Ordering::Relaxed) == 1);
+}
+
+fn restage_for(playing: bool) {
     let song = SONG.lock().ok().and_then(|g| g.clone());
     if let Some(s) = song {
-        stage_image(&s);
+        stage_image_for(&s, playing);
     }
 }
 
@@ -2179,25 +2244,54 @@ pub fn play() {
     }
     // the open song's playing takes the output back from a file a file window plays
     file_play_stop();
-    if TRANSPORT.load(Ordering::Relaxed) != 1 {
+    let starts = TRANSPORT.load(Ordering::Relaxed) != 1;
+    if starts {
         cancel_count_in();
         if TAKE_READY.load(Ordering::Relaxed) {
             count_in();
         }
     }
-    TRANSPORT.store(1, Ordering::Relaxed);
     // Song playback plays the export's image: drop the audition records before the first frame.
-    // ...and the tie legato assembled into it.
+    // ...and the tie legato assembled into it. Before the transport starts, which what a jump takes over
+    // is read off it for.
     let had = had | AUDITION.lock().map(|mut a| !std::mem::take(&mut *a).is_empty()).unwrap_or(false);
     if had || LEGATO.load(Ordering::Relaxed) != 0 {
-        restage();
+        restage_for(true);
         REPUSH.store(true, Ordering::Release);
     }
+    if starts {
+        let there = JUMPED.swap(false, Ordering::Acquire).then(|| there_at(standing_tick())).flatten();
+        *THERE.lock().unwrap() = there;
+    }
+    // Release: the callback that sees the transport start sees all of the above
+    TRANSPORT.store(1, Ordering::Release);
 }
+
+// `THERE` for tick `tick` of the staged image. The start of the song has nothing before it.
+fn there_at(tick: u32) -> Option<There> {
+    if tick == 0 {
+        return None;
+    }
+    let gen = IMAGE_GEN.load(Ordering::Acquire);
+    let mut run = RUN_UP.lock().unwrap();
+    if run.as_ref().is_none_or(|r| r.0 != gen) {
+        let img = TIME_IMAGE.lock().unwrap().clone();
+        *run = img.and_then(|i| RunUp::new(i).ok()).map(|r| (gen, r));
+    }
+    let mut there = run.as_mut()?.1.at(tick)?;
+    there.held = STAGED_HELD.load(Ordering::Relaxed);
+    Some(there)
+}
+// A Pause is a Stop that stands where the song was: its rewind and its cut, since a voice the keys keep
+// alive would walk its programs on, and a closed 6581 voice passes its waveform. The Play after it takes
+// the song over there, as after a jump.
 pub fn pause() {
     HUSH.store(true, Ordering::Release); // gate off held notes so nothing sustains past the pause
     cancel_count_in();
     end_stretch();
+    RESET_TICK.store(standing_tick(), Ordering::Relaxed);
+    RESET.store(true, Ordering::Relaxed);
+    JUMPED.store(true, Ordering::Release);
     TRANSPORT.store(2, Ordering::Relaxed);
     live_restage();
 }
@@ -2205,6 +2299,7 @@ pub fn stop() {
     HUSH.store(true, Ordering::Release); // an armed voice keeps the engine alive, so gate off explicitly
     cancel_count_in();
     end_stretch();
+    RESET_TICK.store(0, Ordering::Relaxed);
     RESET.store(true, Ordering::Relaxed); // rewind to the start
     TRANSPORT.store(0, Ordering::Relaxed);
     live_restage();
@@ -2227,6 +2322,7 @@ fn live_restage() {
 pub fn shutdown() {
     TRANSPORT.store(0, Ordering::Relaxed);
     std::thread::sleep(std::time::Duration::from_millis(150));
+    close_board();
 }
 // Manual "Reset Chip": reset + warm the emulated SID. The only path that resets the chip.
 pub fn reset_chip() {
@@ -2318,6 +2414,7 @@ pub fn set_preview_emu(on: bool) -> Result<(), String> {
         rebuild_emu_image()?;
     }
     PREVIEW_EMU.store(on, Ordering::Release);
+    RESET_TICK.store(0, Ordering::Relaxed);
     RESET.store(true, Ordering::Relaxed); // rewind both engines so the two paths start alike
     Ok(())
 }
@@ -2681,10 +2778,6 @@ pub fn cut_wraps() -> Vec<pack3::CutWrap> {
 pub fn staged_calls() -> u8 {
     STAGED_CALLS.load(Ordering::Relaxed)
 }
-// Whether the song now staged runs an effect on a tick's own frame.
-pub fn staged_fx_tick0() -> bool {
-    STAGED_FX_TICK0.load(Ordering::Relaxed)
-}
 // Rebuild the preview image with `instr` cut as if a note played it, so a live note can sound an
 // instrument that is not placed yet. An instrument the packer refuses is dropped again, leaving
 // the image and PREVIEW_ERR as they were: the song did not change, so neither may its verdict.
@@ -2874,6 +2967,26 @@ pub fn load_str(text: &str, name: &str) -> Result<(), String> {
     load_save(save);
     Ok(())
     }
+}
+
+/// The song as the file at `path` holds it, through `load_str`'s door, in place of the open one as
+/// a step of its history -- an undo takes the changes back -- re-seated where the transport stands,
+/// as an undo is. The step is the song as saved.
+pub fn revert_file(path: &std::path::Path) -> Result<(), String> {
+    let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+    let save: SaveFile = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+    save.check_version()?;
+    let save = with_origin(save, &text);
+    set_song_ui(save.ui.clone());
+    *SONG_IMPORT.lock().unwrap() = save.import.clone();
+    let song = Song::from_save(save);
+    set_sid_model(song.params.sid_model);
+    if let Some(h) = HISTORY.lock().unwrap().as_mut() {
+        h.record(song.clone(), "Revert to latest save");
+        h.mark_saved();
+    }
+    restore(Some(song));
+    Ok(())
 }
 
 /// What a song file holds, read through Open's own door but kept apart from the song in the editor,
@@ -3153,10 +3266,20 @@ pub fn history_extras() -> (Vec<Option<String>>, usize) {
 }
 
 // Jump playback to an absolute timeline tick, stored for the audio thread to apply at a
-// callback boundary, where `Preview::seek` seats each voice. Pair with play() for "play from
+// callback boundary, where `Preview::jump` seats each voice. Pair with play() for "play from
 // tick N".
 pub fn seek(tick: u32) {
     end_stretch();
+    if TRANSPORT.load(Ordering::Relaxed) == 1 {
+        let there = there_at(tick);
+        *THERE.lock().unwrap() = there;
+    } else {
+        JUMPED.store(true, Ordering::Release);
+    }
+    // a rewind still waiting for its fade would put the machine back where it was sent before this
+    if RESET.load(Ordering::Relaxed) {
+        RESET_TICK.store(tick, Ordering::Relaxed);
+    }
     SEEK_TICK.store(tick, Ordering::Relaxed);
     SEEK_REQ.store(true, Ordering::Release);
 }
@@ -3248,13 +3371,13 @@ pub fn playhead() -> ([i32; 3], [u16; 3], [u32; 3]) {
     playhead_at(at)
 }
 
-// Where the transport stands while no frame plays: a seek or a Stop's rewind may not have reached the
-// machine yet.
+// Where the transport stands while no frame plays: a seek or a rewind may not have reached the machine
+// yet.
 fn standing_tick() -> u32 {
     if SEEK_REQ.load(Ordering::Acquire) {
         SEEK_TICK.load(Ordering::Acquire)
     } else if RESET.load(Ordering::Relaxed) {
-        0
+        RESET_TICK.load(Ordering::Relaxed)
     } else {
         MACHINE_TICK.load(Ordering::Relaxed)
     }
@@ -5078,6 +5201,13 @@ fn scope_isolate_write(
 // output discarded. Only on a real chip reset (startup / the Reset Chip button), never
 // per play -- so once warm the chip stays warm across stop/play.
 fn warmup_chip(sid: &mut Sid, max_cycles: u32) {
+    // A real chip has no emulation to warm and would only sound the burst: the tap sees none of it.
+    let tap = sid.set_tap(None);
+    warmup_untapped(sid, max_cycles);
+    sid.set_tap(tap);
+}
+
+fn warmup_untapped(sid: &mut Sid, max_cycles: u32) {
     let mut tmp = [0i16; 4096];
     for v in 0u8..3 {
         let b = v * 7;
@@ -5115,6 +5245,10 @@ fn build_stream<T>(
 where
     T: SizedSample + FromSample<f32> + 'static,
 {
+    // the board paces the engine, and this stream plays what the engine made, as the board plays it
+    if let Some(f) = board::following() {
+        return board::follower_stream::<T>(device, cfg, f);
+    }
     let mut engine = engine::<T>(cfg, channels);
     device.build_output_stream(
         *cfg,
@@ -5153,6 +5287,15 @@ fn engine<T>(cfg: &cpal::StreamConfig, channels: usize) -> Box<dyn FnMut(&mut [T
 where
     T: SizedSample + FromSample<f32>,
 {
+    engine_with(cfg, channels, None)
+}
+
+// `engine`, its chip keeping in `tap` what it is told, for a board that plays the same (`board`).
+fn engine_with<T>(cfg: &cpal::StreamConfig, channels: usize, tap: Option<std::sync::Arc<Mutex<sidfp::Tap>>>)
+    -> Box<dyn FnMut(&mut [T], Option<f64>) + Send>
+where
+    T: SizedSample + FromSample<f32>,
+{
     let mut sid = Sid::new();
     sid.set_sampling(CLOCK_PAL, cfg.sample_rate);
     OUT_RATE.store(cfg.sample_rate, Ordering::Relaxed);
@@ -5173,6 +5316,7 @@ where
     let max_cycles =
         ((tmp.len() as u64 - 2) * CLOCK_PAL as u64 / cfg.sample_rate.max(1) as u64) as u32;
     warmup_chip(&mut sid, max_cycles); // the constructor reset the chip cold; warm it once
+    sid.set_tap(tap);
 
     // Main-output scope: decimate the mono output into ~4s of (min,max) bins. State
     // lives here (single-owner, like `leftover`); one bin every `decim` output samples.
@@ -5287,12 +5431,16 @@ where
                     sid.write(b + 6, 0);
                 }
                 sid.write(0x18, 0);
+                // Four frames clocked in no time at all: a board, whose chip releases in its own
+                // time, is given the writes above and none of the time.
+                let tap = sid.set_tap(None);
                 let mut flush = CYCLES_PER_FRAME * 4;
                 while flush > 0 {
                     let step = flush.min(max_cycles.max(1));
                     let _ = sid.clock(step, &mut tmp);
                     flush -= step;
                 }
+                sid.set_tap(tap);
                 feed.abandon();
                 leftover.clear();
                 metro.abandon();
@@ -5349,13 +5497,13 @@ where
                             // routines for this. `leftover` is kept for the same
                             // reason -- dropping a frame of resampled output would be the click
                             // the fade exists to remove.
-                            let before_first_tick = m.tick() == 0;
+                            let unplayed = m.unplayed();
                             if let Err(e) = m.reseat_edit() {
                                 eprintln!("preview: {e}");
                             }
-                            // Before the first tick that re-seat is an `init`, which takes a held
+                            // At the song's start that re-seat is an `init`, which takes a held
                             // key's note with it: struck again, under the new image.
-                            if before_first_tick {
+                            if unplayed {
                                 for v in (0..3).filter(|&v| LIVE_ON_LAST[v].load(Ordering::Relaxed)) {
                                     LIVE_TIE[v].store(false, Ordering::Relaxed);
                                     LIVE_TRIG[v].store(true, Ordering::Release);
@@ -5423,20 +5571,27 @@ where
             // for: the rewind runs at once (HUSH has already cut the notes). Waiting would leave it
             // never running, and HUSH's gate-off with it, so a Play after a Stop would sound no
             // voice at all.
-            if RESET.load(Ordering::Relaxed) && (gain <= 0.0 || MONITOR_MASK.load(Ordering::Relaxed) != 0) {
+            let rewound = RESET.load(Ordering::Relaxed) && (gain <= 0.0 || MONITOR_MASK.load(Ordering::Relaxed) != 0);
+            if rewound {
                 RESET.store(false, Ordering::Relaxed);
+                let here = RESET_TICK.load(Ordering::Relaxed);
                 if let Some(m) = ed.as_mut() {
-                    m.init(); // rewind cursors; the chip stays warm (no cold reset)
+                    // rewind cursors; the chip stays warm (no cold reset)
+                    if here == 0 {
+                        m.init();
+                    } else if let Err(e) = m.rewind_to(here) {
+                        eprintln!("preview: {e}");
+                    }
                 }
-                stand_at(0);
+                stand_at(here);
                 view_frames.clear();
                 view_steps.clear();
-                (view_jump, jump_tick) = (true, 0);
+                (view_jump, jump_tick) = (true, here);
                 // the band starts again with the first frame played from the start, as at a seek
                 RASTER_FRESH.store(true, Ordering::Relaxed);
                 // Rewind the packed audition image too: re-running its init is its only rewind
-                // (it has no seek). Handled by the EMU_RELOAD block just below.
-                if PREVIEW_EMU.load(Ordering::Relaxed) {
+                // (it has no seek, so it goes on from a pause). Handled by the EMU_RELOAD block below.
+                if PREVIEW_EMU.load(Ordering::Relaxed) && here == 0 {
                     EMU_RELOAD.store(true, Ordering::Release);
                 }
                 // Hard-cut every voice without resetting the chip (keep the noise LFSR / DC
@@ -5451,12 +5606,14 @@ where
                     sid.write(b + 6, 0); // sustain/release = 0 -> envelope falls to 0 in ~7ms
                 }
                 sid.write(0x18, 0); // master volume 0
+                let tap = sid.set_tap(None); // the board is given the writes and none of the time
                 let mut flush = CYCLES_PER_FRAME * 4;
                 while flush > 0 {
                     let step = flush.min(max_cycles.max(1));
                     let _ = sid.clock(step, &mut tmp);
                     flush -= step;
                 }
+                sid.set_tap(tap);
                 feed.abandon();
                 leftover.clear();
                 metro.abandon();
@@ -5496,23 +5653,21 @@ where
                 return;
             };
             let mut sought = SEEK_REQ.swap(false, Ordering::Acquire);
-            // `init` plays tick 0 at once, with no frame before it for a release or a hard restart,
-            // and a Pause's fade clocks the chip short of the 32768 cycles a rate counter can take to
-            // reach the fastest release. So a jump there once the song has sounded is a Stop's rewind
-            // -- its gate-off, its fade and its cut -- and a song playing goes on from tick 0 as a Play
-            // after a Stop does.
-            if sought && SEEK_TICK.load(Ordering::Acquire) == 0 && prev_transport != 0 {
+            // `init` plays tick 0 at once, with no frame before it for a release or a hard restart.
+            // So a jump there while the song plays is a Stop's rewind -- its gate-off, its fade and its
+            // cut -- and the song goes on from tick 0 as a Play after a Stop does. A Pause has had its
+            // rewind already.
+            if sought && SEEK_TICK.load(Ordering::Acquire) == 0 && prev_transport == 1 {
                 sought = false;
-                if prev_transport == 1 {
-                    HUSH.store(true, Ordering::Release);
-                }
+                HUSH.store(true, Ordering::Release);
+                RESET_TICK.store(0, Ordering::Relaxed);
                 RESET.store(true, Ordering::Relaxed);
             }
             // A rewind waiting for its fade, a Stop's or a jump's: the song stands meanwhile, and a
             // Play in that time plays from the start once the rewind is through.
             let rewinding = RESET.load(Ordering::Relaxed);
             if sought {
-                if let Err(e) = m.seek(SEEK_TICK.load(Ordering::Acquire)) {
+                if let Err(e) = m.jump(SEEK_TICK.load(Ordering::Acquire)) {
                     eprintln!("preview: {e}");
                 }
                 stand_at(m.tick());
@@ -5547,7 +5702,7 @@ where
                 push_writes(&mut sid, &m.bus.writes, &mut ed_regs);
                 between.extend_from_slice(&m.bus.writes);
             }
-            let transport = TRANSPORT.load(Ordering::Relaxed);
+            let transport = TRANSPORT.load(Ordering::Acquire);
             // The rasterline readout describes one continuous stretch of playback: Play begins a
             // new one, and a stop or a pause leaves the last standing to be read.
             let started = transport == 1 && prev_transport != 1;
@@ -5564,10 +5719,19 @@ where
             }
             prev_transport = transport;
             let playing = transport == 1;
+            // The song goes on from here as it does played to here, after a jump: one made while it plays,
+            // or the place a Play starts from -- once a rewind waiting for its fade has put the machine there.
+            if (started || (sought || rewound) && playing) && !rewinding {
+                if let Ok(mut g) = THERE.try_lock() {
+                    if let Some(t) = g.take_if(|t| t.tick == m.tick()) {
+                        m.take_over(t);
+                    }
+                }
+            }
             // The Chase, where the song starts walking: at Play, at a jump made while it plays, and
             // after a count-in of clicks alone, a buffer on from where it ended.
             let counted = std::mem::take(&mut count_ended);
-            if (started || (sought || counted) && playing) && CHASE.load(Ordering::Relaxed) && !COUNTING.load(Ordering::Relaxed) && !rewinding {
+            if (started || (sought || counted || rewound) && playing) && CHASE.load(Ordering::Relaxed) && !COUNTING.load(Ordering::Relaxed) && !rewinding {
                 between_resync |= chase_notes(m, &mut sid, &mut ed_regs, &mut between);
             }
             // The count-in `play` worked out runs from here, frame by frame, and a Pause or a Stop
@@ -5605,6 +5769,8 @@ where
             }
             let nframes = data.len() / channels.max(1);
             let silent = OUTPUT_SILENT.load(Ordering::Relaxed);
+            // the board plays the chip, and this output the metronome alone (`board`)
+            let chip = if board::COMPUTER_PLAYS_CHIP.load(Ordering::Relaxed) { 1.0f32 } else { 0.0 };
             let s_begin = out_samples;
             // The chip runs only as far as this buffer needs (`produce`): a frame begins once the last
             // has been clocked through, and is clocked as far as the samples still to write.
@@ -5641,13 +5807,14 @@ where
                         // that runs out between two of them shows the rows it walked.
                         play_keyed(m, &mut keys, |m| publish_lanes(&m.read(), 0x07));
                         // The loop's end stops the song with the transport's Loop off: the machine holds
-                        // there, and the next callback's gate-off and seek are a Stop's, back on the
-                        // loop's start -- here, since the machine is the one that knows where it stands
+                        // there, and the next callback's gate-off and rewind are a Stop's, standing on
+                        // the loop's start -- here, since the machine is the one that knows where it stands
                         if m.ended() && TRANSPORT.load(Ordering::Relaxed) == 1 {
+                            JUMPED.store(true, Ordering::Release);
                             TRANSPORT.store(0, Ordering::Relaxed);
                             HUSH.store(true, Ordering::Release);
-                            SEEK_TICK.store(CYCLE_START_TICK.load(Ordering::Relaxed), Ordering::Relaxed);
-                            SEEK_REQ.store(true, Ordering::Release);
+                            RESET_TICK.store(CYCLE_START_TICK.load(Ordering::Relaxed), Ordering::Relaxed);
+                            RESET.store(true, Ordering::Relaxed);
                             LOOP_ENDED.store(true, Ordering::Release);
                         }
                         publish_raster(m.frame_cycles());
@@ -5770,7 +5937,7 @@ where
                 // The click takes the chip's fade out and not its fade in, which would swallow the
                 // first beat's rise.
                 let click = if gain_target > 0.0 { click } else { click * gain };
-                let s = if silent { 0.0 } else { (raw as f32 / 32768.0 * gain + click).clamp(-1.0, 1.0) };
+                let s = if silent { 0.0 } else { (raw as f32 / 32768.0 * gain * chip + click).clamp(-1.0, 1.0) };
                 peak = peak.max(s.abs());
                 let v = T::from_sample(s);
                 for c in 0..channels {
@@ -6240,6 +6407,26 @@ fn audio_thread() {
         KEY_DELAY.store(0, Ordering::Relaxed); // the old stream's figure says nothing of the new one
         SMALL_BUFFER.store(false, Ordering::Relaxed);
         OUTPUT_LOST.store(false, Ordering::Release); // what the last stream said is answered here
+        // The board, when it is asked for, plays until the output is asked for again -- or until it
+        // refuses or goes, when the computer's audio below plays a machine staged once more.
+        if board::wanted(asks) {
+            let open = || match interface.then(|| open_interface(pick.clone())) {
+                Some(Ok(open)) => Ok(open),
+                Some(Err(refused)) => open_output(&host, name.clone(), asked, Some(refused)),
+                None => open_output(&host, name.clone(), asked, None),
+            };
+            let again = board::run(asks, asked, open);
+            mark_driver(None);
+            if again {
+                continue;
+            }
+            restage();
+            if PREVIEW_EMU.load(Ordering::Relaxed) {
+                EMU_RELOAD.store(true, Ordering::Release);
+            }
+            RELOAD.store(true, Ordering::Release);
+            OUTPUT_LOST.store(false, Ordering::Release);
+        }
         let default = || host.default_output_device().and_then(|d| device_name(&d));
         let then = LISTS_OUTPUTS.then(default).flatten();
         let (opened, on_interface) = match interface.then(|| open_interface(pick)) {
@@ -6825,14 +7012,15 @@ fn probe_machine(song: &Song) -> Preview {
     Preview::for_song(song, &Opts::for_song(song, "")).unwrap_or_else(|e| panic!("preview image: {e}"))
 }
 
-// Like trace_regs, but first arms the synced DAW loop from the song's loop_a/r/b/on --
-// exercises the player-owned loop the audio thread normally drives.
+// Like trace_regs, but from the song's first step on, and first arms the synced DAW loop from the song's
+// loop_a/r/b/on -- exercises the player-owned loop the audio thread normally drives.
 pub fn trace_regs_loop(song: &Song, frames: u32) -> Vec<[u8; 0x19]> {
     let mut m = probe_machine(song);
     // The loop is the host's -- two absolute ticks and a seek at the end one -- so it is set
     // on the machine and needs no seats and no ordering against `init`. `probe_machine` has
     // already inited; a loop the transport has not reached yet changes nothing before then.
     m.set_loop(song.loop_on.then_some((song.loop_r, song.loop_b)));
+    m.to_tick();
     (0..frames).map(|_| { m.play_frame(); m.regs() }).collect()
 }
 
@@ -6898,15 +7086,14 @@ fn vib_freq(rows: &[[u8; 0x19]]) -> Vec<i32> {
 // Sweep every (speed, amp) nibble pair through the real engine and report what each one plays.
 //
 // The 1.7 vibrato's rise and fall terminate on different tests, so its period and depth are not
-// derivable from the bytes -- they have to be measured, which is what this is for. The table the
-// importers map a source vibrato onto (`import::swm::VIB_TABLE`) is generated from its output; no
-// closed-form arithmetic holds over most of the space.
+// derivable from the bytes -- they have to be measured, which is what this is for: no closed-form
+// arithmetic holds over most of the space.
 //
-// `delay`/`vinc` are instrument bytes 17 and 18. That table is the (1, 0) sweep -- run from the
-// first frame, no speed ramp; the other axes move the period while they ramp and have no table of
-// their own, and `vib_traj` gives their per-frame trajectory instead.
+// `delay`/`vinc` are instrument bytes 17 and 18. The (1, 0) sweep runs from the first frame with no
+// speed ramp; the other axes move the period while they ramp, and `vib_traj` gives their per-frame
+// trajectory instead.
 //
-// `note` exists so the caller can prove the table is note-independent: the offset is absolute, so
+// `note` exists so the caller can prove the sweep is note-independent: the offset is absolute, so
 // both the period in frames and the swing in frequency units are the same at every note, and only
 // the swing expressed in cents moves with the octave.
 pub fn vib_probe(note: u8, delay: u8, vinc: u8) -> Vec<VibRow> {
@@ -7040,7 +7227,8 @@ pub fn tick_len_probe(song: &Song, from: u32, ticks: usize, seek: bool) -> Vec<(
 }
 
 // Where in its frame each tick begins -- the index, among the frame's `multi` calls, of the call
-// that runs it -- played from the start, and after a transport seek to `from`. Frames are counted
+// that runs it -- played from the start, and after a transport seek to `from`: its jump alone
+// (`Preview::jump`), whose replay of the commands before it sets the tempo. Frames are counted
 // from `init` in the played run and from the seek in the sought one, which is where the audio
 // callback makes a seek: between frames. The two must agree, or restarting playback from a
 // location puts the grid up to N-1 calls from where the composer heard it. A single-speed song is
@@ -7050,7 +7238,7 @@ pub fn tick_phase_probe(song: &Song, from: u32, ticks: usize) -> (Vec<(u32, u32)
         let mut m = probe_machine(song);
         let n = m.img.packed.multi.max(1) as u64;
         if seek {
-            m.seek(from).expect("seek");
+            m.jump(from).expect("seek");
         }
         let (mut out, mut calls) = (Vec::new(), 0u64);
         while out.len() < ticks {
@@ -7248,7 +7436,7 @@ pub fn loop_seek_probe(song: &Song, a: u32, b: u32, from: u32, ticks: usize) -> 
     let arm = || {
         let mut m = probe_machine(song);
         m.set_loop(Some((a, b)));
-        m.seek(a).expect("seek to the loop start");
+        m.jump(a).expect("seek to the loop start");
         m
     };
     // A machine each, rather than one disarmed and re-armed: two independent runs is what the
@@ -7269,7 +7457,7 @@ fn tick_lens(m: &mut Preview, _song: &Song, start: u32, from: u32, ticks: usize,
 {
     let mut tick = start;
     if seek {
-        m.seek(from).expect("seek");
+        m.jump(from).expect("seek"); // the replay's own tempo and swing, as `tick_phase_probe`
         tick = from;
     }
     // The transport's own tick, not a per-voice seat: a tick boundary is when it moves. The host

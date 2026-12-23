@@ -75,7 +75,7 @@ impl Mode {
     }
 }
 
-// The 71 (mnemonic, mode) pairs this assembler takes, and nothing else: an unsupported pair is an
+// The 81 (mnemonic, mode) pairs this assembler takes, and nothing else: an unsupported pair is an
 // error rather than a silently-encoded guess. The flag marks the rows whose c2 macro tests
 // `n.bits()<=8` -- the mnemonics that have a zero-page counterpart. On an absolute row it is what
 // carries the >= $0100 assert; on a `Mode::Zp` row it is the same fact seen from the other side,
@@ -89,6 +89,7 @@ const TABLE: &[(&str, Mode, u8, bool)] = &[
     ("adc", Mode::Zp, 0x65, true),
     ("and", Mode::Abs, 0x2d, true),
     ("and", Mode::AbsX, 0x3d, true),
+    ("and", Mode::AbsY, 0x39, false),
     ("and", Mode::Imm, 0x29, false),
     ("asl", Mode::Abs, 0x0e, true),
     ("asl", Mode::Imp, 0x0a, false),
@@ -105,6 +106,7 @@ const TABLE: &[(&str, Mode, u8, bool)] = &[
     ("cmp", Mode::AbsX, 0xdd, true),
     ("cmp", Mode::AbsY, 0xd9, false),
     ("cmp", Mode::Imm, 0xc9, false),
+    ("cmp", Mode::IndY, 0xd1, false),
     ("cpx", Mode::Abs, 0xec, true),
     ("cpx", Mode::Imm, 0xe0, false),
     ("cpy", Mode::Imm, 0xc0, false),
@@ -127,6 +129,7 @@ const TABLE: &[(&str, Mode, u8, bool)] = &[
     ("lda", Mode::IndY, 0xb1, false),
     ("lda", Mode::Zp, 0xa5, true),
     ("ldx", Mode::Abs, 0xae, true),
+    ("ldx", Mode::AbsY, 0xbe, true),
     ("ldx", Mode::Imm, 0xa2, false),
     ("ldy", Mode::Abs, 0xac, true),
     ("ldy", Mode::AbsX, 0xbc, true),

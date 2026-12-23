@@ -28,4 +28,6 @@ The song plays at the file's tempo as a new song's window would set it, in the f
 
 The imported song is saved with where it came from: the song file, its tracker, the subtune and multispeed it was imported with, and the date and time of the import. While it is open this page shows them, and whether the song file has been saved since - when importing again brings its changes in. **Import again...** puts the song back on the page with the same settings, to change any of them before pressing **Import**.
 
+An instrument the song plays in more than one way, with another chord, vibrato or table position, comes in once for each, with what is different after its name, as in `BASS+ch02`.
+
 Under them is what does not play as it does in its own tracker, in that tracker's terms and with how many times the song has each: **Did not come across** for what SIDbase dropped - a GoatTracker 7XY, say, which sets the waveform from a pattern row - and **Came across differently** for what it plays another way. The song keeps this list with the rest of its record.

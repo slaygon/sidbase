@@ -4,7 +4,7 @@ A command runs when its step plays: an opcode and up to two parameters, in a lan
 
 A new command starts with the values you last gave one of its kind, until you close SIDbase.
 
-## All 17 opcodes
+## All 18 opcodes
 
 | # | Code | Name | p1 | p2 | Effect |
 |---|---|---|---|---|---|
@@ -25,6 +25,7 @@ A new command starts with the values you last gave one of its kind, until you cl
 | E | VIB | Vibrato | rate | depth | The sounding note's Vibrato, without restarting it. |
 | F | BND | Pitch bend | semitones | fine | A point of a bend line: the pitch at this step, from the note sounding. |
 | 10 | ARP | Arpeggio | arpeggio | - | One of the song's arpeggios on the sounding note - under **Sticky ARP**, on every note of the voice until the next `ARP`. Empty: each instrument's own. |
+| 11 | NST | Note start | switches | on | Whether the voice's notes start the pulse and the filter program over, and get a hard restart and a re-attack, until its next `NST`. |
 
 The number is the one Tracker's type cell shows, in hex.
 
@@ -114,6 +115,32 @@ Plays one of the song's arpeggios: any an instrument's **Arp** lane or another `
 
 It needs the song's **Arpeggio lane** setting on, as the Arp lane does; while it is off, an `ARP` is kept but not played. An arpeggio an `ARP` plays cannot be deleted from the Arp lane's list until the `ARP` is taken out.
 
+### NST Note start
+
+What the voice's notes do as they start, from the note on the same step until the voice's next `NST`. It has four switches:
+
+- **Pulse** and **Cutoff** - each note **restarts** its instrument's pulse or filter program, as notes do without an `NST`, or the program already playing **runs on** under the notes, whichever instrument they have.
+- **Hard restart** and **Re-attack** - **on** or **off** whatever the instrument has, or the **instrument's** own setting again.
+
+A switch with nothing lit is left as it was, so an `NST` can change one and keep the others. Pick them in the clip editor: click the `NST` mark, then the box beside the lane. A click on the lit one takes that switch out of the command.
+
+It needs no note on its step, and it holds from clip to clip and over the song's loop. On a step that has a command already, put it on the **Voice lane** row: it is not one of the two commands a step can play.
+
+- A program has to be started before it can run on. With **Pulse** running on from the song's first note, no pulse program ever starts, and a pulse waveform is silent.
+- A hard restart needs the re-attack, so **Re-attack** off means neither.
+- With the song's **Hard restart** setting off, no note gets one.
+- The keys you play yourself start the instrument as it is.
+
+In Tracker, p1 is the switches the command sets and p2 the ones it turns on, added up: 1 pulse, 2 cutoff, 4 hard restart, 8 re-attack. One in p2 alone goes back to the instrument's own.
+
+| From here on | p1 | p2 |
+|---|---|---|
+| The pulse runs on | 01 | 00 |
+| The pulse restarts | 01 | 01 |
+| The pulse and the cutoff run on | 03 | 00 |
+| No hard restart | 04 | 00 |
+| Hard restart as each instrument has it | 00 | 04 |
+
 ### FX. Effect, RPT Re-point, FRT Filter route
 
 Three commands the importers write, so a GoatTracker or SidFactory2 song keeps what its patterns did:
@@ -144,14 +171,15 @@ Which opcodes each place accepts follows from what the parameter *is*.
 | VIB | yes | no | yes |
 | BND | yes | no | no |
 | ARP | yes | no | yes |
+| NST | yes | no | yes |
 
-The **global lane** takes what is no one voice's business - tempo, volume, filter routing, filter ownership, swing, cutoff - and a **voice lane** what belongs to one voice - its envelope, its marks, its Vibrato.
+The **global lane** takes what is no one voice's business - tempo, volume, filter routing, filter ownership, swing, cutoff - and a **voice lane** what belongs to one voice - its envelope, its marks, its Vibrato, how its notes start.
 
 `VBC` is refused on every automation lane: its row index means different things in the two playback walks, and nothing on that path translates between them.
 
 **A limit worth knowing:**
 
-A song's commands are deduplicated: it is distinct (opcode, p1, p2) combinations that count, so a hundred identical `TMP 06` rows cost one entry. The first **64** cost nothing extra. Past 64 the export reaches up to **255** at a small cost in player time on that song, and past that it rounds cutoff values to a coarser step until they fit; a song that still does not fit is refused.
+A song's commands are deduplicated: it is distinct (opcode, p1, p2) combinations that count, so a hundred identical `TMP 06` rows cost one entry. An `NST` takes none. The first **64** cost nothing extra. Past 64 the export reaches up to **255** at a small cost in player time on that song, and past that it rounds cutoff values to a coarser step until they fit; a song that still does not fit is refused.
 
 ## The numbering, and older songs
 

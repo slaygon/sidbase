@@ -86,6 +86,8 @@ Hard restart forces the envelope down for a short window before a note, so the n
 
 It is built in rather than written in the tables: a window of two frames, or of the instrument's Gate lead, this toggle opting an instrument out. Off, it also lets the exported `.sid` link a leaner player.
 
+The **Gate lead** counts back from the note that comes after the instrument's. In a SID-Wizard song it counts back from the instrument's own notes, and is 1 frame or 2.
+
 ## The lanes
 
 The bar over each tab - **Waveform**, **Pitch**, **Pulse**, **Filter**, **Vibrato** - is green where that slot has a program, red where it is empty. The open tab is stored with the page (**View > Shortcuts page...**), so one key can open the Waveform lane and another the Pitch lane, listed in the View menu as *Instrument: Pitch*.

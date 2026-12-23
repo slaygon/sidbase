@@ -36,7 +36,7 @@ None of these has a key to begin with: give one in **Preferences > Keys**, or ri
 
 ## The ruler
 
-The ruler counts the song's bars and shows the locators: the span from the locator start point to the locator end point, brighter from the locator loop point on, green while the locators are on and a faint red while they are off. They are set on the timeline's ruler.
+The ruler counts the song's bars and shows the locators: the span from the locator start point to the locator end point, brighter from the locator loop point on, green while the locators are on and a faint red while they are off. Its upper half is the locators', as on the timeline's ruler: drag a locator point to move it, drag the band between them to move all three, and double-click the band to switch the locators on or off. Its lower half moves the playhead. Right-click it to set a locator point there.
 
 ## Drawing and deleting
 
@@ -286,6 +286,8 @@ The editor remembers which rows you leave on, and opening a song switches on eve
 
 **`Shift`+`F11`, with the lane what you last clicked,** gives the lane the clip editor's whole room, the timeline staying above it; again, and the notes have their room back. With anything else last clicked, `Shift`+`F11` fills the window with the page as usual.
 
+**Small lanes**, at the clip editor's foot, makes the rows a third as tall, so the notes have the room and the lane is still seen. The box at its left is too short then for the rows' switches: switch it off to use them. A mark you click still shows its numbers there, the box reaching up over the lowest keys when they need the room.
+
 Each mark is a **block filling its step's column** on its row, coloured and tagged by what it is. A plain value - a cutoff, a tempo - fills its block to that value, so a run reads as a shape; a command that is not one number - a swing word, a filter's routing byte - is a labelled block. An **ARP** writes its arpeggio's name on its block, with an arrow pointing up where its steps rise in order and down where they fall. Give arpeggios short names, such as `Gmaj7`; one without a name leaves its block blank, and its hover shows its offsets.
 
 **On the Velocity row** a velocity is a bar filled to its value: drag it up or down, or double-click the row under a note to give the note one, starting at what its instrument sustains at, so nothing changes until you drag it. With several velocities picked, dragging one, or typing a value into its box, sets them all to it. Its `x` gives the note its instrument's own back. A tied note takes none, nor does a gliding one, whose glide byte is its rate. A velocity stays with its note and never moves on its own.
@@ -332,7 +334,7 @@ They are edited as the clip's own are, and every change goes to the automation l
 
 ### Commands that compete
 
-Two commands that set the same thing on the same step **compete**: the player runs both and only the last is heard, the other costing data and time each frame for nothing. Two **SWG**s compete, and so do a **TMP** and a **SWG** (both set the tempo), an **ADS** and an **AD.** or **SR.**, a **velocity** and an **SR.** or **ADS** on its note's step (both set the sustain after the note starts), **FLT** and **FRT** (the filter's routing), any two of **FX.**, **VIB**, **VBC** and a bend dot on one voice (the voice has one effect), and two **ARP**s on one voice (its arpeggio). The tempo, the volume and the filter are the whole song's, so they compete across voices and with the **Global lane** row; a voice's own things compete only on that voice, in its clip and on its **Voice lane** row.
+Two commands that set the same thing on the same step **compete**: the player runs both and only the last is heard, the other costing data and time each frame for nothing. Two **SWG**s compete, and so do a **TMP** and a **SWG** (both set the tempo), an **ADS** and an **AD.** or **SR.**, a **velocity** and an **SR.** or **ADS** on its note's step (both set the sustain after the note starts), **FLT** and **FRT** (the filter's routing), any two of **FX.**, **VIB**, **VBC** and a bend dot on one voice (the voice has one effect), two **ARP**s on one voice (its arpeggio), and two **NST**s on one voice that set the same switch. The tempo, the volume and the filter are the whole song's, so they compete across voices and with the **Global lane** row; a voice's own things compete only on that voice, in its clip and on its **Voice lane** row.
 
 **A command that would compete is dimmed.** Hover it in the double-click list to see what it would compete with. A drag stops at the last step it could go to, and a paste, a velocity or a bend dot that would compete isn't added ([C02](errors.md#c02-commands-compete)).
 

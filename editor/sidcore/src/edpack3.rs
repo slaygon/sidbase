@@ -37,7 +37,7 @@ use std::collections::HashMap;
 
 use crate::cpu6502::{Bus, Cpu};
 use crate::pack3::image::{self, Image3};
-use crate::pack3::Opts;
+use crate::pack3::{Opts, StartNeed};
 use crate::song::Song;
 
 /// Where the preview assembles the player. The preview needs no relocation -- it runs at
@@ -73,6 +73,148 @@ pub const LIVE_SMC: [(&str, u16); 16] = [
 const WALKER_SMC: [&str; 11] = ["play.fstep", "play.ftime", "play.fcut", "play.r1", "play.r2",
                                 "play.r3", "play.r5", "play.fnext", "play.fset", "play.fjump",
                                 "play.r6"];
+
+/// The cutoff program's bytes in the state region, and the operands of `LIVE_SMC` that are not its own:
+/// the volume's and the tempo's, which a seek's replay of the commands before it sets.
+const FILTER_STATE: [&str; 5] = ["filt_lo", "foff", "flt_last", "ms_fv", "ms_fc"];
+const REPLAYED_SMC: [&str; 3] = ["play.fvol", "play.swld", "play.swlen"];
+
+/// Where a voice reads next and what its fetch has decoded there, which a seat sets; the gatetimer with
+/// them, which says when that fetch comes.
+const DECODER: [&str; 23] = ["v_olpos", "v_ollo", "v_olhi", "v_seqlo", "v_seqhi", "v_pattptr", "v_dur", "v_newdur", "v_trans",
+                             "v_instr", "v_newnote", "v_newflags", "v_newglide", "v_newcmd", "v_newcmd2", "v_newacc",
+                             "v_newgate", "v_goff", "v_newins", "v_nst", "v_ndl", "v_ndlg", "v_gt"];
+
+/// What playing a song from its start leaves the player right before the call that begins `tick`,
+/// which is what a seek there puts under the transport (`Preview::take_over`). Read off a `RunUp`.
+#[derive(Clone)]
+pub struct There {
+    pub tick: u32,
+    /// voices the image only holds, for the keys to play on: nothing in here is theirs
+    pub held: u8,
+    /// the image's `shape`
+    shape: u64,
+    /// the state region, from `lo` on, and the operands of `LIVE_SMC` the image has, at their addresses
+    lo: u16,
+    state: Vec<u8>,
+    smc: Vec<(u16, u8)>,
+    /// the registers on the chip
+    regs: [u8; 0x19],
+    parked: [u16; 3],
+    /// Carried through an image swap (`Preview::reload`): where the voices read next is the machine's own.
+    swapped: bool,
+}
+
+impl There {
+    /// The byte in here of address `a`.
+    fn byte(&mut self, a: u16) -> Option<&mut u8> {
+        match a.checked_sub(self.lo).filter(|&k| (k as usize) < self.state.len()) {
+            Some(k) => self.state.get_mut(k as usize),
+            None => self.smc.iter_mut().find(|x| x.0 == a).map(|x| &mut x.1),
+        }
+    }
+}
+
+/// A song played from its start with no chip, keeping `There` for every tick it has reached. It plays
+/// on as far as it is asked, so a place it has passed costs nothing.
+pub struct RunUp {
+    m: Preview,
+    at: Vec<There>,
+}
+
+impl RunUp {
+    pub fn new(img: Image3) -> Result<Self, String> {
+        let mut m = Preview::new(img)?;
+        m.init();
+        Ok(RunUp { m, at: Vec::new() })
+    }
+
+    /// None where a tick never comes: no tempo the player takes reaches 256 frames.
+    pub fn at(&mut self, tick: u32) -> Option<There> {
+        let mut idle = 0u32;
+        while self.at.len() <= tick as usize {
+            idle += 1;
+            if self.m.ticks_next() {
+                self.at.push(self.m.here());
+                idle = 0;
+            } else if idle > 256 * self.m.img.packed.multi.max(1) as u32 {
+                return None;
+            }
+            self.m.play_call();
+        }
+        Some(self.at[tick as usize].clone())
+    }
+
+    /// Where an export begins that starts at `tick`, whose player fetches its first notes on frames of their own
+    /// (`START_LEAD`): the machine as the call finds it that leaves the tick that many off. `lead` says how many, given the
+    /// longest gatetimer a note of the tick is fetched by. And the voices that fetch nothing there, in the middle of
+    /// what they play.
+    pub fn ahead(&self, tick: u32, lead: impl Fn(u8) -> u8) -> Option<(There, [bool; 3], u8)> {
+        let mut m = Preview::new(self.m.img.clone()).ok()?;
+        m.init();
+        while m.tick < tick {
+            m.play_call();
+        }
+        let at = |m: &Preview, a: u16| [0, 1, 2].map(|v| m.bus.ram[a as usize + v * VSTRIDE]);
+        let (held, gates) = (at(&m, m.img.sym("v_dur")?).map(|d| d != 0), at(&m, m.reads.gt));
+        let lead = lead((0..3).filter(|&v| !held[v]).map(|v| gates[v]).max().unwrap_or(0));
+        while m.tick == tick {
+            let there = m.here();
+            m.play_call();
+            if m.bus.ram[m.reads.speed_counter as usize] == lead {
+                return Some((there, held, lead));
+            }
+        }
+        None
+    }
+}
+
+/// Where a byte of an export's start state goes (`pack3::StartState`): from the state region's start, from
+/// `play`, or a register of the chip.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StartAt {
+    State(u8),
+    Play(u8),
+    Chip(u8),
+}
+
+/// A byte an export that starts past the song's top has to put in to stand where the song played there
+/// does, and whose it is: a voice's, 0 to 2, or the filter's, 3.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct StartByte {
+    pub at: StartAt,
+    pub to: u8,
+    pub of: usize,
+}
+
+/// An export's own machine as its `init` leaves it, and what it lacks (`Preview::started`): the bytes, and
+/// what its image has not for them, as `StartByte::of` counts whose.
+pub(crate) struct Started {
+    pub own: Preview,
+    pub bytes: Vec<StartByte>,
+    pub absent: [Vec<StartNeed>; 4],
+}
+
+/// What the machine's state holds addresses and offsets into: the state region's labels, the blob's
+/// sections where they sit -- the blob ladder moves the blob a page when a code path grows the player
+/// into it, every offset staying as it was -- and each sequence's own start (`seq_lo`/`seq_hi`).
+/// Between two images of one shape a state is as good in the one as in the other.
+fn shape(img: &Image3) -> Result<u64, String> {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let g = |n: &str| img.sym(n).ok_or_else(|| format!("the player has no `{n}`"));
+    let (lo, hi) = (g("state_begin")?, g("state_end")?);
+    let mut labels: Vec<(u16, &str)> = img.sym.iter().filter(|(_, &a)| a >= lo && a < hi).map(|(n, &a)| (a, n.as_str())).collect();
+    labels.sort_unstable();
+    let mut h = DefaultHasher::new();
+    (lo, hi, labels, img.blob_addr).hash(&mut h);
+    for x in img.packed.sections(None) {
+        (&x.label, x.off).hash(&mut h);
+        if matches!(x.label.as_str(), "seq_lo" | "seq_hi") {
+            x.bytes.hash(&mut h);
+        }
+    }
+    Ok(h.finish())
+}
 
 /// The entry points the host calls. Resolved by name on every image, and by failing rather than
 /// defaulting where the player must have them: a `get(...).unwrap_or(0)` on a routine that has
@@ -120,6 +262,8 @@ pub struct Preview {
     /// image's first call (`Entries::first`). After it the generator's bytes are not the
     /// machine's to call again: a swap leaves them behind, and a layout may put them in the state.
     fresh: bool,
+    /// The transport has made no call of `play` since `init`, and no jump: it stands at the song's start.
+    unplayed: bool,
     /// The addresses the readback reads, resolved once per image.
     reads: Reads,
     /// The host index of this image, for the transport. Built with the image, because a seek must
@@ -177,20 +321,37 @@ pub struct Preview {
     /// The live arpeggio each voice was last struck with (`live_arp_cells`): its cells and speed,
     /// which an image swap writes into the new image's region again.
     live_arp: [Option<(Vec<i8>, u8)>; 3],
+    /// the image's `shape`
+    shape: u64,
+    /// What the song leaves the player at the tick a seek put it on, until that tick's call takes it
+    /// (`take_over`), and the registers that go out ahead of that call.
+    there: Option<There>,
+    owed: Option<[u8; 0x19]>,
+    /// The voices (bit v) a note was struck on since the seek, or the keys play on: they keep their own.
+    struck: u8,
+    /// The voices whose note the seek let go, silent until their gate opens again.
+    quiet: u8,
+    /// After the loop's wrap, each voice's next note as the tick it begins on and the instrument the song
+    /// has in force for it (`wrap_to`).
+    coming: [Option<(u32, u8)>; 3],
+    /// `seek`'s own run of the song to its tick, kept for the next one.
+    run: Option<Box<RunUp>>,
 }
 
 impl Preview {
     pub fn new(img: Image3) -> Result<Self, String> {
         let ent = Entries::from(&img)?;
         let reads = Reads::of(&img)?;
+        let shape = shape(&img)?;
         let mut bus = Bus::new();
         bus.ram.copy_from_slice(&img.ram);
         let idx = hostidx::build(&img.packed)?;
-        Ok(Preview { bus, cpu: Cpu::default(), img, ent, fresh: true, reads, idx, tick: 0, loop_range: None,
+        Ok(Preview { bus, cpu: Cpu::default(), img, ent, fresh: true, unplayed: true, reads, idx, tick: 0, loop_range: None,
                      loop_stop: false, stop_due: false, ended: false, primed: 0, mask: 7, pre: Snap::default(), heard: Snap::default(),
                      pre_play: Snap::default(), parked: [0; 3], regs: [0; 0x19], base: 0,
                      frame_cycles: 0, begun: [(0, 0); 16], nbegun: 0, ncalls: 0, wrote: [0; 3],
-                     period: crate::PAL_FRAME as u32, one_call: false, live_arp: [None, None, None] })
+                     period: crate::PAL_FRAME as u32, one_call: false, live_arp: [None, None, None],
+                     shape, there: None, owed: None, struck: 0, quiet: 0, coming: [None; 3], run: None })
     }
 
     /// The machine the editor previews `song` in: lowered, assembled at the preview address, and
@@ -256,15 +417,33 @@ impl Preview {
     /// moves a section leaves those pointing into the old layout; re-seating them is the host-side
     /// re-seat's job (`reseat_edit`), so the swap alone is transparent only where the layout held.
     ///
-    /// Returns whether the layout moved -- the blob's base or its sections, or the state region's --
-    /// which a value edit can do (the song's first Vibrato adds a record column and a state block): the
-    /// caller then re-seats (`reseat_edit`), since the voices' sequence and orderlist pointers
-    /// still address the old blob.
+    /// Returns whether the caller re-seats the voices (`reseat_edit`): where the layout moved -- the
+    /// blob's base or its sections, or the state region's -- which a value edit can do (the song's
+    /// first Vibrato adds a record column and a state block), since their sequence and orderlist
+    /// pointers still address the old blob; where a Note start command behind the transport changed,
+    /// for a note the player has fetched already; where one it has fetched has a command or a glide, which
+    /// it keeps as a row of the old image's table; where the song stands at its start and starts another
+    /// number of frames ahead of its first step; and where the song has yet to reach the tick a seek put it
+    /// on. What it takes over there goes through the swap as the machine's own state, so that a cursor,
+    /// an operand or a label the new image has elsewhere is carried by one rule, and is read back off it
+    /// for the tick, less where the voices read next, which the re-seat finds in the new image.
     pub fn reload(&mut self, img: Image3) -> Result<bool, String> {
+        let due = self.there.take().map(|t| {
+            let (held, clock) = (t.held, self.reads.clock.iter().map(|&a| (a, self.bus.ram[a as usize])).collect::<Vec<_>>());
+            self.put(t);
+            for (a, x) in clock {
+                self.bus.ram[a as usize] = x;
+            }
+            (held, self.owed.take())
+        });
+        self.run = None;
         let saved: Vec<(&str, u8)> = Self::smc_addrs(&self.img.sym)
             .into_iter()
             .map(|(n, a)| (n, self.bus.ram[a as usize]))
             .collect();
+        let page = self.filter_page();
+        let switches = self.switches();
+        let rows = self.fetched_rows();
 
         // the player seeds its own operands, on a copy, so nothing here restates the rule
         let mut scratch = Bus::new();
@@ -278,18 +457,9 @@ impl Preview {
         let hi = img.blob_addr as usize + img.blob.len();
         self.bus.ram[lo..hi].copy_from_slice(&scratch.ram[lo..hi]);
         self.fresh = false;
-        // What the state region holds addresses into: each section where it sits, from the blob's
-        // base -- which the blob ladder moves a page when a code path grows the player into it, every
-        // offset staying as it was -- and each sequence's own start (`seq_lo`/`seq_hi`).
-        let layout = |i: &Image3| -> (u16, Vec<(String, usize, Vec<u8>)>) {
-            let secs = i.packed.sections(None).into_iter().map(|x| {
-                let starts = if matches!(x.label.as_str(), "seq_lo" | "seq_hi") { x.bytes } else { Vec::new() };
-                (x.label, x.off, starts)
-            });
-            (i.blob_addr, secs.collect())
-        };
         let remapped = self.remap_state(&img, &scratch)?;
-        let moved = remapped || layout(&self.img) != layout(&img);
+        let was = std::mem::replace(&mut self.shape, shape(&img)?);
+        let moved = remapped || self.shape != was;
         if remapped {
             // snapshots of the old layout name other bytes in the new one
             self.heard = Snap::default();
@@ -325,7 +495,9 @@ impl Preview {
         self.remap_records(&img);
         if let Some(before) = recs_before {
             self.carry_arp_cursor(&img, before);
+            self.carry_cursors(&img, before, page)?;
         }
+        self.carry_gates(&img, &scratch)?;
         // after the records, whose carried numbers it reads
         self.relatch_rates(&img)?;
         // The Vibrato's recompute, under every origin: fx 4 adds a step fx_7 cached from the
@@ -343,7 +515,13 @@ impl Preview {
         }
         let reads = Reads::of(&img)?;
         let idx = hostidx::build(&img.packed)?;
+        // A voice's Note start switches go by what they say, where each has its bit being the image's own. An
+        // edit to one the song has played by now holds from its next note; any other leaves the voice what
+        // it has, which after the loop's wrap is the end of the loop's.
+        let edited = [0, 1, 2].map(|v| self.idx.switched(v, self.tick + 1) != idx.switched(v, self.tick + 1));
+        let switches = [0, 1, 2].map(|v| if edited[v] { idx.switched(v, self.tick) } else { switches[v] });
         let old_arp = self.img.packed.live_arp;
+        let start = self.unplayed && self.img.packed.start_lead != img.packed.start_lead;
         self.img = img;
         self.ent = ent;
         self.idx = idx;
@@ -356,9 +534,36 @@ impl Preview {
         // the readback's addresses move with the labels for the same reason the entries do, and a
         // stale one reads a plausible wrong byte rather than failing
         self.reads = reads;
+        self.set_switches(switches);
         self.ndl_patches();
         self.live_arp_restore(old_arp);
-        Ok(moved)
+        let seat = moved || due.is_some() || edited.contains(&true) || rows || start;
+        if let Some((held, Some(regs))) = due {
+            self.there = Some(There { held, regs, swapped: true, ..self.here() });
+        }
+        Ok(seat)
+    }
+
+    /// A voice has fetched its next event ahead of the event's tick, with a command or a glide on it: a row of the
+    /// image's table for either.
+    fn fetched_rows(&self) -> bool {
+        let at = |n: &str, v: usize| self.img.sym(n).map_or(0, |a| self.bus.ram[a as usize + v * VSTRIDE]);
+        (0..3).any(|v| at("v_newcmd", v) | at("v_newflags", v) & 0x10 != 0)
+    }
+
+    /// The voices' Note start switches (`pack3::nst`), whichever bits this image has them in.
+    fn switches(&self) -> [u8; 3] {
+        let at = self.reads.nst.map(|a| a as usize);
+        [0, 1, 2].map(|v| at.map_or(0, |a| self.img.packed.nst.state(self.bus.ram[a + v * VSTRIDE])))
+    }
+
+    /// ...and set, those this image has no bit for left out.
+    fn set_switches(&mut self, to: [u8; 3]) {
+        if let Some(a) = self.reads.nst {
+            for (v, state) in to.into_iter().enumerate() {
+                self.bus.ram[a as usize + v * VSTRIDE] = self.img.packed.nst.raw(state);
+            }
+        }
     }
 
     /// The state region kept across a swap, moved to the new image's layout. A code path's per-voice
@@ -366,9 +571,10 @@ impl Preview {
     /// the song-wide bytes after the blocks -- `speed_counter` among them -- move with it, so
     /// without this an edit that adds or drops a block leaves every one of them read from its old
     /// address: the tick counter from another byte, and the song derails on the next note (a new
-    /// instrument's first Vibrato binding FX_VIB mid-play does it). A block moves whole, so each old
-    /// byte goes with the label before it; bytes of a block the new image adds keep the values
-    /// `init` gave them on the scratch run, and a dropped block's are left behind.
+    /// instrument's first Vibrato binding FX_VIB mid-play does it). A voice's bytes go each with its own
+    /// label, at the voice's place in both, since a code path can have a label at the end of another's
+    /// block (NST's in block I); a song-wide one's go with the label before them. Bytes of a block the new
+    /// image adds keep the values `init` gave them on the scratch run, and a dropped block's are left behind.
     fn remap_state(&mut self, img: &Image3, scratch: &Bus) -> Result<bool, String> {
         let span = |sym: &HashMap<String, u16>| -> Result<(usize, usize), String> {
             let g = |n: &str| sym.get(n).map(|&a| a as usize).ok_or(format!("the player has no `{n}`"));
@@ -390,10 +596,11 @@ impl Preview {
         for (k, (a, n)) in old.iter().enumerate() {
             let Some(&b) = img.sym.get(n) else { continue };
             let end = old.get(k + 1).map_or(oe, |x| x.0);
-            for x in *a..end {
-                let y = b as usize + (x - a);
+            let bytes: Vec<usize> = if n.starts_with("v_") { (0..3).map(|v| v * VSTRIDE).collect() } else { (0..end - a).collect() };
+            for x in bytes {
+                let y = b as usize + x;
                 if (ns..ne).contains(&y) {
-                    st[y - ns] = self.bus.ram[x];
+                    st[y - ns] = self.bus.ram[a + x];
                 }
             }
         }
@@ -406,34 +613,118 @@ impl Preview {
     /// instrument's hard restart or re-attack, or an audition that cuts an unplaced one in, moves
     /// every record after it. Carried as numbers, a voice then plays and reports another instrument
     /// (an HR play-along's dot and walker heads land on the wrong row). So each is carried by what
-    /// it names: the instrument, and which of that instrument's records it was counted in order --
-    /// one instrument's records share a class, so the sort keeps their order -- else the
-    /// instrument's first. A record whose instrument left the image keeps its number.
+    /// it names: the instrument, and of that instrument's records the one with the same command folded
+    /// into it, else the one it was counted in order -- one instrument's records share a class, so the
+    /// sort keeps their order -- else the first. A record whose instrument left the image keeps its number.
     fn remap_records(&mut self, img: &Image3) {
         let (old, new) = (&self.img.packed.places.recs, &img.packed.places.recs);
-        if old.len() == new.len() && old.iter().zip(new).all(|(a, b)| a.instr == b.instr) {
+        if old.len() == new.len() && old.iter().zip(new).all(|(a, b)| (a.instr, &a.ovr) == (b.instr, &b.ovr)) {
             return;
         }
         let (Some(&snd), Some(&ins)) = (img.sym.get("v_snd"), img.sym.get("v_instr")) else { return };
         let carry = |r: u8| -> u8 {
             let Some(o) = old.get(r as usize) else { return r };
             let nth = old[..r as usize].iter().filter(|x| x.instr == o.instr).count();
-            let mut same = new.iter().enumerate().filter(|(_, x)| x.instr == o.instr).map(|(k, _)| k as u8);
-            same.clone().nth(nth).or_else(|| same.next()).unwrap_or(r)
+            let same = || new.iter().enumerate().filter(|(_, x)| x.instr == o.instr).map(|(k, x)| (k as u8, x));
+            same().find(|(_, x)| x.ovr == o.ovr).or_else(|| same().nth(nth)).or_else(|| same().next()).map_or(r, |x| x.0)
         };
         for v in [0usize, 7, 14] {
             for a in [snd as usize + v, ins as usize + v] {
                 self.bus.ram[a] = carry(self.bus.ram[a]);
             }
         }
+        for (_, rec) in self.coming.iter_mut().flatten() {
+            *rec = carry(*rec);
+        }
+    }
+
+    /// The cutoff pool's page the walker reads, which it carries in the high byte of its own reads.
+    fn filter_page(&self) -> u8 {
+        match (self.reads.r2hi, self.reads.ftab_hi) {
+            (Some(a), Some(h)) => u8::from(self.bus.ram[a as usize] != h),
+            _ => 0,
+        }
+    }
+
+    /// How far ahead of its step a voice's next event is read is its sounding instrument's gatetimer, or the voice's
+    /// default, and both keep to the song's shortest tick: carried past an edit that makes that shorter, the read falls
+    /// on no frame of a tick, and the voice has read its last note. So the default is the edited song's, and a voice with
+    /// a lead that song has no room for has the default until its next note. `scratch` is the edited image as `init`
+    /// leaves it.
+    fn carry_gates(&mut self, img: &Image3, scratch: &Bus) -> Result<(), String> {
+        let need = |n: &str| img.sym.get(n).map(|&a| a as usize).ok_or_else(|| format!("the player has no `{n}`"));
+        let (gt, gdef) = (need("v_gt")?, need("v_gdef")?);
+        for b in [0, VSTRIDE, 2 * VSTRIDE] {
+            self.bus.ram[gdef + b] = scratch.ram[gdef + b];
+            if self.bus.ram[gt + b] as u32 >= img.packed.shortest_tick {
+                self.bus.ram[gt + b] = scratch.ram[gdef + b];
+            }
+        }
+        Ok(())
+    }
+
+    /// The other walkers' cursors are rows of pools every program shares, so an edit that gives one
+    /// program a row more or less moves all those packed after it. Carried as numbers, every other note
+    /// sounding would walk the rows now under its cursor until its next note. So each is carried by what
+    /// it names, the program and the place in it, and a program that left the image leaves its cursor as
+    /// it was. A slide's and a bend's rate is an entry of the speed table, or a pitch line's of its
+    /// records, and goes by what the entry holds. `before` holds the voices' records as the old image
+    /// numbers them, and `page` the cutoff pool's page the walker was on.
+    fn carry_cursors(&mut self, img: &Image3, before: [u8; 3], page: u8) -> Result<(), String> {
+        let (old, new) = (&self.img.packed.places, &img.packed.places);
+        let g = |n: &str| img.sym.get(n).map(|&a| a as usize).ok_or_else(|| format!("the player has no `{n}`"));
+        let (snd, wave, pulse, fx, param) = (g("v_snd")?, g("v_waveptr")?, g("v_pulseptr")?, g("v_fx")?, g("v_param")?);
+        let held = img.sym.get("v_pulsekp").map(|&a| a as usize);
+        let (bend0, bend) = (bend_fx0(img), fx_number(img, "fxtbl_bend"));
+        let ram = &mut self.bus.ram;
+        for (v, &rec) in before.iter().enumerate() {
+            let b = v * VSTRIDE;
+            let now = ram[snd + b] as usize;
+            let recs = (rec as usize, now);
+            if let Some((w, to)) = old.wave_both(new, recs, ram[wave + b]) {
+                ram[wave + b] = w.carry(to, ram[wave + b]);
+            }
+            // a vibrato curve's cursor stands where another effect keeps a speed-table index, and a pulse
+            // program waiting for its note keeps its place beside its cursor
+            let curves = [(Kind::Pulse, pulse + b)].into_iter().chain(held.map(|a| (Kind::Pulse, a + b)))
+                .chain((ram[fx + b] == 5).then_some((Kind::Vib, param + b)));
+            for (kind, a) in curves {
+                if let Some((p, to)) = old.both(new, kind, recs, ram[a], 0) {
+                    ram[a] = p.carry(to, ram[a]);
+                }
+            }
+            let (f, k) = (ram[fx + b], ram[param + b]);
+            let to = if f < bend0 && matches!(f & 7, 2 | 3 | 6) || Some(f) == bend {
+                speed(&self.img.packed, k).and_then(|is| (1..=255).find(|&n| speed(&img.packed, n) == Some(is)))
+            } else if f >= bend0 {
+                pitch_line(&self.img.packed, k).and_then(|is| (1..=255).find(|&n| pitch_line(&img.packed, n) == Some(is)))
+            } else {
+                None
+            };
+            ram[param + b] = to.unwrap_or(k);
+        }
+        if let Some(&step) = img.sym.get("play.fstep") {
+            let a = step as usize + 1;
+            if let Some((p, to)) = old.both(new, Kind::Filt, (before[0] as usize, ram[snd] as usize), ram[a], page) {
+                ram[a] = p.carry(to, ram[a]);
+                for (n, off) in LIVE_SMC.iter().filter(|x| x.1 == 2) {
+                    if let Some(&op) = img.sym.get(*n) {
+                        let at = (op + off) as usize;
+                        ram[at] = img.ram[at].wrapping_add(to.page);
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     /// A voice's arpeggio cursor is a row of the image's table and its speed was latched from its
     /// record, and the record's program can stand elsewhere in the new image, or be another length
     /// or speed. Carried as they were, a held note walks whatever bytes now stand there. So a cursor
     /// in the record's program goes to the same step of the new one, or to its first where the new
-    /// one has no such step; a cursor anywhere else is an ARP command's or a live chord's. `before`
-    /// holds the voices' records as the old image numbers them.
+    /// one has no such step. One in another program is an ARP command's, as Sticky ARP's selection is,
+    /// and is carried as the other walkers' are; a live chord's is neither, and the host writes its region
+    /// again. `before` holds the voices' records as the old image numbers them.
     fn carry_arp_cursor(&mut self, img: &Image3, before: [u8; 3]) {
         let g = |n: &str| img.sym.get(n).map(|&a| a as usize);
         let (Some(ptr), Some(spd), Some(off), Some(snd)) = (g("v_arpptr"), g("v_arpspd"), g("v_arpoff"), g("v_snd")) else { return };
@@ -446,10 +737,17 @@ impl Preview {
             let marker = (first..=255).find(|&r| ram[tab + r - 1] == 0x7f)?;
             Some((first.min(ram[tab + marker] as usize), marker))
         };
+        let (old, new) = (&self.img.packed.places, &img.packed.places);
+        let carried = |rec: u8, now: u8, cur: u8| old.both(new, Kind::Arp, (rec as usize, now as usize), cur, 0).map_or(cur, |(p, to)| p.carry(to, cur));
         for (v, &old_rec) in before.iter().enumerate() {
             let b = v * VSTRIDE;
+            let now = self.bus.ram[snd + b];
+            if let Some(sel) = g("v_arpsel") {
+                self.bus.ram[sel + b] = carried(old_rec, now, self.bus.ram[sel + b]);
+            }
             let (entered, cur) = (self.img.ram[old_col as usize + old_rec as usize], self.bus.ram[ptr + b] as usize);
             if entered == 0 || !span(&self.img.ram, old_tab, entered).is_some_and(|(lo, marker)| (lo..marker).contains(&cur)) {
+                self.bus.ram[ptr + b] = carried(old_rec, now, cur as u8);
                 continue;
             }
             let (lo, _) = span(&self.img.ram, old_tab, entered).unwrap_or((cur, 0));
@@ -471,8 +769,9 @@ impl Preview {
     /// Carried as they were, a sounding note steps its walkers at another rate until its next note, or
     /// at the old one while the composer changes it; so each is worked out again here from the record
     /// the voice is sounding, as the note init works it out, and the cutoff program's from the voice
-    /// that seized it (its present record: the one at the seize is not kept). Run on the new image's
-    /// bytes, after the body copy and the records' remap.
+    /// that seized it. One whose voice has gone on to a note with another class keeps its rate, in the
+    /// new image's bits: the record it was seized by is not kept. Run on the new image's bytes, after
+    /// the body copy and the records' remap.
     fn relatch_rates(&mut self, img: &Image3) -> Result<(), String> {
         let g = |n: &str| img.sym.get(n).map(|&a| a as usize);
         let (Some(rc), Some(snd)) = (g("v_rc"), g("v_snd")) else { return Ok(()) };
@@ -487,7 +786,16 @@ impl Preview {
             .filter_map(|&(f, s, part)| g(f).map(|fa| sec(s).map(|sa| (fa, sa, part))))
             .collect::<Result<Vec<_>, _>>()?;
         let col = sec(if walkers.is_empty() { "ins_rc" } else { "ins_rprof" })?;
+        // a class's rate: the frame's own call and the passes its bit steps on
+        let rate = |cls: &[u8], c: u8| 1 + cls.iter().filter(|&&p| p & c != 0).count();
+        let bit = |r: usize| if r == 1 { Some(0) } else { (0..7).map(|k| 1u8 << k).find(|&c| rate(&img.packed.ms_cls, c) == r) };
+        let was = if self.img.sym("v_rf").is_some() { "v_rf" } else { "v_rc" };
         let ram = &mut self.bus.ram;
+        let seized = match (self.img.sym("ms_fc"), g("ms_fc"), g("ms_fv"), g(was)) {
+            (Some(_), Some(fc), Some(fv), Some(w)) if ram[fv] != 0 && ram[fc] != ram[w + ram[fv].trailing_zeros() as usize * VSTRIDE] =>
+                bit(rate(&self.img.packed.ms_cls, ram[fc])),
+            _ => None,
+        };
         for v in 0..3 {
             let byte = ram[col + ram[snd + v * VSTRIDE] as usize];
             let class = |b: u8| if b & 0x80 != 0 { ram[vc + v * VSTRIDE] } else { b };
@@ -510,7 +818,7 @@ impl Preview {
         if let (Some(fc), Some(fv)) = (g("ms_fc"), g("ms_fv")) {
             if ram[fv] != 0 {
                 let v = ram[fv].trailing_zeros() as usize;
-                ram[fc] = ram[g("v_rf").unwrap_or(rc) + v * VSTRIDE];
+                ram[fc] = seized.unwrap_or(ram[g("v_rf").unwrap_or(rc) + v * VSTRIDE]);
             }
         }
         Ok(())
@@ -626,6 +934,11 @@ impl Preview {
             && self.reads.ms_i.map_or(true, |a| self.pre_state(a) == 0)
         {
             self.tick += 1;
+            for v in 0..3 {
+                if let Some((_, rec)) = self.coming[v].take_if(|c| c.0 == self.tick) {
+                    self.bus.ram[self.reads.instr as usize + v * VSTRIDE] = rec;
+                }
+            }
         }
         for &(_, r, v) in self.bus.writes.iter() {
             if (r as usize) < self.regs.len() {
@@ -673,14 +986,23 @@ impl Preview {
         self.heard = Snap::default();
         self.pre_play = Snap::default();
         self.parked = [0; 3];
+        self.let_go();
         let e = if self.fresh { self.ent.first } else { self.ent.init };
         self.fresh = false;
         self.call(e);
+        self.unplayed = true;
+    }
+
+    /// The transport stands at the song's start with nothing played: an edit's re-seat there is `init`.
+    pub fn unplayed(&self) -> bool {
+        self.unplayed
     }
 
     /// One call of `play`. A multispeed song has `MULTI` of them a frame -- see `play_frame`.
     pub fn play_call(&mut self) {
         self.bus.writes.clear();
+        self.unplayed = false;
+        self.arrive();
         let e = self.ent.play;
         self.call(e);
         self.loop_check();
@@ -712,6 +1034,14 @@ impl Preview {
     /// The next call runs a tick frame, by the test `call` counts ticks with.
     pub fn ticks_next(&self) -> bool {
         self.bus.ram[self.reads.speed_counter as usize] == 1 && self.reads.ms_i.map_or(true, |a| self.bus.ram[a as usize] == 0)
+    }
+
+    /// Play up to the next tick's call: the frames a song has ahead of its first step (`START_LEAD`), whole ones, or a
+    /// seek's lead-in.
+    pub fn to_tick(&mut self) {
+        while !self.ticks_next() {
+            self.play_call();
+        }
     }
 
     /// The loop's end stops the transport rather than wrapping it.
@@ -754,6 +1084,8 @@ impl Preview {
             let c0 = self.cpu.cycles;
             let first = self.bus.writes.len();
             let was = self.tick;
+            self.unplayed = false;
+            self.arrive();
             self.call(e);
             self.ncalls += 1;
             // read before `loop_check`, whose wrap moves the count off the step this call began
@@ -1030,6 +1362,9 @@ struct Reads {
     /// What a fetch decodes and only its event's tick consumes -- `v_newcmd`, `v_newcmd2`,
     /// `v_newflags`, `v_newacc`, and `v_newgate` under GATE_TICK. A seat clears them (`seat_at`).
     decoded: Vec<u16>,
+    /// `GOFF_LATE`: the gate-off a note read still waits for, its fetch test aimed a frame on meanwhile, and the
+    /// lead each voice reads its events by
+    goff: Option<(u16, u16)>,
     // the decoder's own seats: what a seek writes
     olpos: u16,
     seqlo: u16,
@@ -1072,6 +1407,8 @@ struct Reads {
     /// `ARP_STICKY`: the arpeggio an ARP selected for each voice's notes, and its frames-1 a row
     arpsel: Option<u16>,
     arpsspd: Option<u16>,
+    /// `NST`: the voices' Note start switches
+    nst: Option<u16>,
     /// the cutoff walker's cursor, its timer and the page its reads are on -- SMC immediates, and
     /// absent in a song with no filter code path
     fstep: Option<u16>,
@@ -1091,6 +1428,18 @@ struct Reads {
     /// `MULSPEED`: the passes left in the frame, 0 when the next call is a frame -- absent outside
     /// the Instruments multispeed
     ms_i: Option<u16>,
+    /// voice 1's bytes, every per-voice label of the state region; and those of them that are where the
+    /// voice reads next and what a fetch has decoded there, the rest being the sounding note's
+    voice: Vec<u16>,
+    decoder: Vec<u16>,
+    /// the cutoff program's bytes and operands, and the operands a replay of the commands sets
+    filter: Vec<u16>,
+    replayed: Vec<u16>,
+    /// every operand of `LIVE_SMC` the image has, and those that are a page
+    smc: Vec<u16>,
+    paged: Vec<u16>,
+    /// where the machine is in a tick and in a frame
+    clock: Vec<u16>,
 }
 
 /// The address of a blob section, from the packer's own offsets. Refuses rather than defaulting:
@@ -1146,9 +1495,11 @@ impl Reads {
             decoded: {
                 let mut d = vec![need("v_newcmd")?, need("v_newcmd2")?, need("v_newflags")?, need("v_newacc")?];
                 d.extend(img.sym("v_newgate"));
+                d.extend(img.sym("v_goff"));
                 d.extend(img.sym("v_ndl"));   // NDL: a seek drops a late note in flight; a re-seat keeps it (`seat_at`)
                 d
             },
+            goff: img.sym("v_goff").zip(img.sym("v_gdef")),
             trans: img.sym("v_trans"),
             arpptr: img.sym("v_arpptr"),
             arptime: img.sym("v_arptime"),
@@ -1156,6 +1507,7 @@ impl Reads {
             arpown: img.sym("v_arpown"),
             arpsel: img.sym("v_arpsel"),
             arpsspd: img.sym("v_arpsspd"),
+            nst: img.sym("v_nst"),
             seq_lo: section(img, "seq_lo")?,
             seq_hi: section(img, "seq_hi")?,
             // a blob section too, with the same trap: `img.sym("swing_tabs")` is always `None`, and
@@ -1189,6 +1541,20 @@ impl Reads {
             ndl: img.sym("v_ndl"),
             ndlg: img.sym("v_ndlg"),
             ms_i: img.sym("ms_i"),
+            voice: {
+                let (lo, hi) = (need("state_begin")?, need("state_end")?);
+                let mut v: Vec<u16> = img.sym.iter().filter(|(n, &a)| n.starts_with("v_") && a >= lo && a < hi).map(|(_, &a)| a).collect();
+                // the table's order is another every run, and an export's start bytes go in this one
+                v.sort_unstable();
+                v
+            },
+            decoder: DECODER.iter().filter_map(|n| img.sym(n)).collect(),
+            filter: FILTER_STATE.iter().filter_map(|n| img.sym(n))
+                .chain(LIVE_SMC.iter().filter(|x| !REPLAYED_SMC.contains(&x.0)).filter_map(|&(n, off)| smc(n, off))).collect(),
+            replayed: LIVE_SMC.iter().filter(|x| REPLAYED_SMC.contains(&x.0)).filter_map(|&(n, off)| smc(n, off)).collect(),
+            smc: LIVE_SMC.iter().filter_map(|&(n, off)| smc(n, off)).collect(),
+            paged: LIVE_SMC.iter().filter(|x| x.1 == 2).filter_map(|&(n, off)| smc(n, off)).collect(),
+            clock: ["speed_counter", "swing_idx", "ms_i"].iter().filter_map(|n| img.sym(n)).collect(),
         })
     }
 }
@@ -1379,7 +1745,38 @@ impl Preview {
     /// The target tick is put on the grid -- on the call of its frame that continuous play runs it
     /// on (`set_tick_period`): a seek happens between frames, and a restart from a location has to
     /// land where playing to it did. The synced loop does not come through here (`wrap_to`).
+    ///
+    /// What the notes before `tick` leave on the player cannot be replayed row by row, so the song is
+    /// played there on a machine of its own (`RunUp`) and the state taken over (`take_over`).
     pub fn seek(&mut self, tick: u32) -> Result<(), String> {
+        self.jump(tick)?;
+        if tick > 0 {
+            if self.run.is_none() {
+                self.run = Some(Box::new(RunUp::new(self.img.clone())?));
+            }
+            if let Some(t) = self.run.as_mut().and_then(|r| r.at(tick)) {
+                self.take_over(t);
+            }
+        }
+        Ok(())
+    }
+
+    /// A rewind that stands on `tick`, a Pause's or the loop end's: `init`, seated there as a jump is,
+    /// so that nothing walks, with the registers the song left. A voice the keys hold takes nothing
+    /// over at the Play after it (`take_over`), so a key there with no pulse program goes on from the
+    /// width the song left.
+    pub fn rewind_to(&mut self, tick: u32) -> Result<(), String> {
+        let regs = self.regs;
+        self.init();
+        self.jump(tick)?;
+        self.regs = regs;
+        Ok(())
+    }
+
+    /// `seek` short of what the notes before `tick` leave, which the caller has to bring: the run of
+    /// the song to it takes longer than the audio callback has.
+    pub fn jump(&mut self, tick: u32) -> Result<(), String> {
+        self.let_go();
         if tick == 0 {
             // The start of the song is the player's own `init`: it clears the state region and
             // seats every voice, which is exactly "nothing has played yet" and is one statement of
@@ -1396,12 +1793,15 @@ impl Preview {
                     self.bus.ram[(n + (v * VSTRIDE) as u16) as usize] = *p as u8;
                 }
             }
+            // ...and how the voices' notes start there, which the fetch of the tick's own already goes by
+            self.set_switches([0, 1, 2].map(|v| self.idx.switched(v, tick)));
             self.seat(tick - 1, Some(calls));
             // ...on a frame's first call: the Instruments multispeed's tick is always one, and the
             // pass counter is state the body copy above does not reach
             if let Some(a) = self.reads.ms_i {
                 self.bus.ram[a as usize] = 0;
             }
+            self.unplayed = false;
         }
         // A seek happens between frames and its priming fetches write the chip; the register file
         // has them, the write log must not, or the audio callback would place a seek's worth of
@@ -1410,6 +1810,291 @@ impl Preview {
         self.tick = tick;
         (self.stop_due, self.ended) = (false, false);
         Ok(())
+    }
+
+    /// Nothing more to take over from before a seek, and no voice left out of it or silenced for it.
+    fn let_go(&mut self) {
+        (self.there, self.owed, self.struck, self.quiet) = (None, None, 0, 0);
+    }
+
+    /// The machine as its next call finds it.
+    fn here(&self) -> There {
+        let (lo, hi) = self.reads.state;
+        There {
+            tick: self.tick,
+            held: 0,
+            shape: self.shape,
+            lo,
+            state: self.bus.ram[lo as usize..hi as usize].to_vec(),
+            smc: self.reads.smc.iter().map(|&a| (a, self.bus.ram[a as usize])).collect(),
+            regs: self.regs,
+            parked: self.parked,
+            swapped: false,
+        }
+    }
+
+    /// Go on from the tick the machine was just put on as the song played there does, `t` its state
+    /// there: a later note can run on with the pulse of one before the tick, glide from its pitch or be
+    /// opened again by a gate on, and the filter is the song's whatever sounds. No list of what a note
+    /// can take over: the whole state goes in, right before the tick's call (`arrive`), so the calls
+    /// until then -- a seat's lead-in, which can be longer than the tick it stands in for, or the bars of
+    /// a count-in -- do not walk a program ahead of the song.
+    ///
+    /// Until then the notes let go ring out as they were. What those calls do need goes in now: the
+    /// gatetimer each voice's next fetch is aimed by, with the seat's own test of whether the machine
+    /// makes that fetch, and the filter, which a note struck meanwhile sounds through. A voice struck since
+    /// the seek with its gate up is a key held as the song starts: it keeps its note, and the filter where it
+    /// runs one.
+    pub fn take_over(&mut self, mut t: There) {
+        if t.tick != self.tick || t.shape != self.shape || !t.smc.iter().map(|x| x.0).eq(self.reads.smc.iter().copied()) {
+            return;
+        }
+        self.struck = (0..3).filter(|&v| self.struck & 1 << v != 0 && self.bus.ram[self.reads.gate as usize + v * VSTRIDE] == 0xff).fold(t.held, |m, v| m | 1 << v);
+        if !self.filter_held() {
+            for &a in &self.reads.filter {
+                if let Some(x) = t.byte(a) {
+                    self.bus.ram[a as usize] = *x;
+                }
+            }
+        }
+        let (period, sent) = (self.bus.ram[self.reads.speed_counter as usize], self.bus.writes.len());
+        for v in 0..3 {
+            let a = self.reads.gt + (v * VSTRIDE) as u16;
+            let Some(&mut gt) = t.byte(a).filter(|_| self.struck & 1 << v == 0) else { continue };
+            if std::mem::replace(&mut self.bus.ram[a as usize], gt) != gt {
+                if let Some(0) = self.seat_voice(v, self.tick - 1) {
+                    self.prime(v, period, None);
+                }
+            }
+        }
+        self.bus.writes.truncate(sent); // a priming fetch's, as at a seek
+        self.there = Some(t);
+    }
+
+    /// Ahead of a play call: the state of the tick a seek put the machine on, where this call begins it,
+    /// and the voices' registers that state was left with, which no walker may send for a while: the
+    /// player writes a pulse only as it moves, and an envelope as a note starts. The filter's go out on
+    /// every call.
+    fn arrive(&mut self) {
+        let begins = self.ticks_next();
+        if let Some(t) = self.there.take_if(|_| begins) {
+            self.put(t);
+        }
+        if let Some(regs) = self.owed.take() {
+            let at = self.cpu.cycles;
+            self.bus.writes.extend(regs[..0x15].iter().enumerate().map(|(r, &x)| (at, r as u8, x)));
+        }
+    }
+
+    /// The machine's state from `t`, with every note let go: its gate down, and silent until it opens
+    /// again, since the envelope still rings from before the seek. All but what is the machine's own: a
+    /// voice struck meanwhile, and the filter where a note held down runs it; a gate on of the tick's own,
+    /// which its fetch has opened by now; and after an image swap where the voices read next, the clock, and
+    /// what the replay of the commands set.
+    fn put(&mut self, mut t: There) {
+        let r = &self.reads;
+        let mut own: Vec<u16> = Vec::new();
+        if t.swapped {
+            own.extend(r.clock.iter().chain(&r.replayed));
+        }
+        for v in 0..3u16 {
+            let (b, regs) = (v * VSTRIDE as u16, v as usize * VSTRIDE..(v as usize + 1) * VSTRIDE);
+            if self.struck & 1 << v != 0 {
+                own.extend(r.voice.iter().map(|a| a + b));
+                own.extend(r.regbuf.iter().flat_map(|a| a + b..a + b + VSTRIDE as u16));
+                t.regs[regs.clone()].copy_from_slice(&self.regs[regs]);
+                t.parked[v as usize] = self.parked[v as usize];
+                continue;
+            }
+            if t.swapped {
+                own.extend(r.decoder.iter().map(|a| a + b));
+            }
+            if self.bus.ram[(r.gate + b) as usize] == 0xff {
+                if let Some(x) = t.byte(r.gate + b) {
+                    *x = 0xff;
+                }
+                continue;
+            }
+            if let Some(x) = t.byte(r.gate + b) {
+                *x = 0xfe;
+            }
+            if let Some(x) = r.regbuf.and_then(|a| t.byte(a + b + 4)) {
+                *x &= 0xfe;
+            }
+            t.regs[regs.start + 4] &= 0xfe;
+            self.quiet |= 1 << v;
+        }
+        if self.filter_held() {
+            own.extend(&r.filter);
+            own.extend(r.regbuf.iter().flat_map(|a| a + 0x15..a + 0x19));
+        }
+        for a in own {
+            if let Some(x) = t.byte(a) {
+                *x = self.bus.ram[a as usize];
+            }
+        }
+        self.bus.ram[t.lo as usize..t.lo as usize + t.state.len()].copy_from_slice(&t.state);
+        for (a, x) in t.smc {
+            self.bus.ram[a as usize] = x;
+        }
+        (self.parked, self.owed) = (t.parked, Some(t.regs));
+    }
+
+    /// What the machine of `cut`, an export that starts where `t` is taken, lacks once its `init` has run, to
+    /// go on as the song -- `full`'s -- does there: the song's state, every note let go as a seek lets
+    /// them, carried into the other image as a live edit carries a sounding machine. Less what is the
+    /// export's own: where its voices read and the events its `init` has fetched, and what the commands
+    /// in force that it has run set.
+    pub(crate) fn started(full: Image3, t: There, cut: &Image3) -> Result<Started, String> {
+        let mut own = Preview::new(cut.clone())?;
+        own.init();
+        let mut m = Preview::new(full)?;
+        m.init();
+        for v in 0..3 {
+            m.bus.ram[m.reads.gate as usize + v * VSTRIDE] = 0xfe;
+        }
+        m.put(t);
+        let mut absent = m.absent_from(cut);
+        let regs = m.owed.take().unwrap_or(m.regs);
+        // (kept past the swap, which takes the cut's for an edit of the song, tick for tick)
+        let switches = m.switches();
+        m.reload(cut.clone())?;
+        m.set_switches(switches);
+        // a program `cut` has not is on no page of it yet
+        if absent[3].is_empty() && m.filter_page() != own.filter_page() {
+            absent[3].push(StartNeed::Page(m.filter_page()));
+        }
+
+        // (a gate the tick before left pending lands on the frame after it, on a note the start lets go)
+        const OWN: [&str; 5] = ["v_mark", "v_gdef", "v_arpsel", "v_arpsspd", "v_gatepend"];
+        const STICKY: [&str; 4] = ["v_gt", "v_instr", "v_newins", "v_nst"]; // set by the notes before, as well as by a fetch
+        let r = &own.reads;
+        let skip: Vec<u16> = DECODER.iter().filter(|n| !STICKY.contains(n)).chain(&OWN).filter_map(|n| cut.sym(n)).collect();
+        let play = own.ent.play;
+        let mut bytes = Vec::new();
+        let mut want = |a: u16, of: usize| {
+            let (was, to) = (own.bus.ram[a as usize], m.bus.ram[a as usize]);
+            // an offset is a byte
+            let at = if (r.state.0..r.state.1).contains(&a) { u8::try_from(a - r.state.0).map(StartAt::State) } else { u8::try_from(a - play).map(StartAt::Play) };
+            if let (Ok(at), true) = (at, was != to) {
+                bytes.push(StartByte { at, to, of });
+            }
+        };
+        for v in 0..3usize {
+            let b = (v * VSTRIDE) as u16;
+            for &a in r.voice.iter().filter(|a| !skip.contains(a)) {
+                want(a + b, v);
+            }
+            for a in r.regbuf.iter().flat_map(|a| a + b..a + b + VSTRIDE as u16) {
+                want(a, v);
+            }
+        }
+        for &a in r.filter.iter().chain(&r.routing).filter(|a| !r.paged.contains(a)) {
+            want(a, 3);
+        }
+        for a in r.regbuf.iter().flat_map(|a| a + 0x15..a + 0x19) {
+            want(a, 3);
+        }
+        if r.regbuf.is_none() {
+            bytes.extend((0..0x15).filter(|&k| own.regs[k] != regs[k])
+                .map(|k| StartByte { at: StartAt::Chip(k as u8), to: regs[k], of: k / VSTRIDE }));
+        }
+        Ok(Started { own, bytes, absent })
+    }
+
+    /// What the voices, and the cutoff program last, are in the middle of that `img` has nothing of: each
+    /// walker's program, by the instrument or the command it is there for, and the effect; where none of
+    /// those is missing, the instrument sounding, whose record a command may read. The filter keeps a
+    /// routing only where the song has a command or an instrument that sets one, and a move of the jumps
+    /// only where it has a cutoff command on a note's step.
+    fn absent_from(&self, img: &Image3) -> [Vec<StartNeed>; 4] {
+        use crate::cmds;
+        let (map, new, r) = (&self.img.packed.places, &img.packed.places, &self.reads);
+        let at = |a: u16, v: usize| self.bus.ram[a as usize + v * VSTRIDE];
+        let instr = |rec: usize| map.recs.get(rec).map(|p| p.instr).filter(|&i| new.recs.iter().all(|p| p.instr != i)).map(StartNeed::Instr);
+        let whose = |rec: usize, o: Owner, cmd: [u8; 3]| match o {
+            Owner::Sounding => instr(rec),
+            Owner::Record(k) => instr(k),
+            Owner::Command(_) => Some(StartNeed::Cmd(cmd)),
+        };
+        let program = |kind: Kind, rec: usize, cur: u8, page: u8| {
+            let (o, p) = map.owner(kind, rec, cur, page).filter(|_| map.both(new, kind, (rec, 0), cur, page).is_none())?;
+            let l = p.lane().unwrap_or(0) as u8;
+            whose(rec, o, match kind {
+                Kind::Pulse => [cmds::RPT, 2, l],
+                Kind::Filt => [cmds::RPT, 3, l],
+                Kind::Vib => [cmds::VIBRATO, l, 0],
+                Kind::Arp => [cmds::ARP, l, 0],
+            })
+        };
+        std::array::from_fn(|w| {
+            let v = w % 3;
+            let rec = at(r.snd, v) as usize;
+            if w == 3 {
+                let step = r.fstep.map_or(0, |a| self.bus.ram[a as usize]);
+                let gone = |n: &str| self.img.sym(n).is_some() && img.sym(n).is_none();
+                let sets = if self.img.packed.axes.cmd_ops.contains(&3) { cmds::FILTER } else { cmds::FROUTE };
+                return [program(Kind::Filt, rec, step, self.filter_page()), gone("flt_rout").then_some(StartNeed::Cmd([sets, 0, 0])),
+                        gone("foff").then_some(StartNeed::CutStart)].into_iter().flatten().collect();
+            }
+            let wave = map.wave_owner(rec, at(r.waveptr, v)).filter(|_| map.wave_both(new, (rec, 0), at(r.waveptr, v)).is_none());
+            let curve = if at(r.fx, v) == 5 { at(r.param, v) } else { 0 };
+            // (a pulse program that waits for its note: `v_pulsekp`)
+            let pulse = at(r.pulseptr, v).max(self.img.sym("v_pulsekp").map_or(0, |a| at(a, v)));
+            let on = [wave.and_then(|(o, w)| whose(rec, o, [cmds::RPT, 1, w.wave_lane as u8])), program(Kind::Pulse, rec, pulse, 0),
+                      program(Kind::Arp, rec, r.arpptr.map_or(0, |a| at(a, v)), 0), program(Kind::Vib, rec, curve, 0),
+                      self.effect_absent(img, v)];
+            if on.iter().all(|n| n.is_none()) { instr(rec).into_iter().collect() } else { on.into_iter().flatten().collect() }
+        })
+    }
+
+    /// The slide, the bend or the Vibrato voice `v` runs, where `img` has not the code or the entry for it.
+    fn effect_absent(&self, img: &Image3, v: usize) -> Option<StartNeed> {
+        use crate::pack3::bend::Line;
+        let at = |n: &str| self.img.sym(n).map_or(0, |a| self.bus.ram[a as usize + v * VSTRIDE]);
+        let (was, now) = (&self.img.packed, &img.packed);
+        let (f, param) = (at("v_fx"), at("v_param"));
+        let rate = |coded: bool| speed(was, param).filter(|is| !coded || (1..=255).all(|k| speed(now, k) != Some(*is)));
+        let is = |n: &str, up: u8| fx_number(&self.img, n).is_some_and(|x| x + up == f);
+        if at("v_blmode") != 0 && img.sym("v_blmode").is_none() {
+            return Some(StartNeed::Line(Line::Layered { rate: 1, off: 1, calls: 1 }));
+        }
+        if is("fxtbl_bend", 0) {
+            let freq = u16::from_le_bytes([at("v_btlo"), at("v_bthi")]);
+            return rate(img.sym("fxtbl_bend").is_some()).map(|(h, l)| StartNeed::Line(Line::Bend { rate: u16::from_be_bytes([h, l]), freq }));
+        }
+        if is("fxtbl_bendp", 0) || is("fxtbl_bendp", 1) {
+            return pitch_line(was, param).filter(|l| !now.bnp.contains(l))
+                .map(|[step, k, freq]| StartNeed::Line(Line::Pitch { up: is("fxtbl_bendp", 0), step, k, freq, calls: 1 }));
+        }
+        match f & 7 {
+            2 | 6 => rate(now.axes.fx_porta).map(|e| StartNeed::Slide(f & 7, e)),
+            3 => rate(now.axes.glide).map(|e| StartNeed::Slide(3, e)),
+            1 | 4 | 7 if !now.axes.fx_vib => {
+                let rec = at("v_instr") as usize; // a tie's instrument gives the voice its Vibrato and not its note
+                Some(match was.places.recs.get(rec) {
+                    Some(p) if was.cols.fx.get(rec).is_some_and(|&f| f & 7 == 1) => StartNeed::Instr(p.instr),
+                    _ => StartNeed::Cmd([crate::cmds::VIBSET, param.wrapping_add(2), at("v_vdepth")]),
+                })
+            }
+            _ => None,
+        }
+    }
+
+    /// A note struck since the seek, or held through it, is still down and runs the filter: its
+    /// instrument has a cutoff program and its voice starts them.
+    fn filter_held(&self) -> bool {
+        let p = &self.img.packed;
+        (0..3).any(|v| {
+            let b = v * VSTRIDE;
+            self.struck & 1 << v != 0 && self.bus.ram[self.reads.gate as usize + b] == 0xff && self.seizes(v)
+                && p.cols.filt.get(self.bus.ram[self.reads.snd as usize + b] as usize).is_some_and(|&f| f != 0)
+        })
+    }
+
+    /// Voice `v`'s notes start their instruments' cutoff programs, the filter being one for the song.
+    fn seizes(&self, v: usize) -> bool {
+        self.img.packed.axes.filter_any || self.img.packed.owner as usize == v * VSTRIDE
     }
 
     /// Re-seat the transport onto a swapped image whose layout moved.
@@ -1435,11 +2120,12 @@ impl Preview {
     ///   * `speed_counter` is carried across, because it is the in-flight tick's countdown and a
     ///     replayed TEMPO row would otherwise retime the grid under the composer's hands.
     ///
-    /// `tick == 0` is the one exception -- the transport is before its first tick, so there is
-    /// nothing seated to preserve -- and it takes `init`, as a seek does.
+    /// A transport that stands at the song's start is the one exception: there is nothing seated to
+    /// preserve, and it takes `init`, as a seek there does. One on the frames ahead of the first tick, or
+    /// in the last tick of a loop back to the start, is in flight like any other.
     pub fn reseat_edit(&mut self) -> Result<(), String> {
         let t = self.tick;
-        if t == 0 {
+        if self.unplayed {
             self.init();
         } else {
             // The in-flight tick is carried whole: its countdown and its swing phase. Both
@@ -1489,7 +2175,11 @@ impl Preview {
             if let Some((a, v)) = foff {
                 self.bus.ram[a as usize] = v;
             }
-            self.seat_keep_gate(t - 1, sc);
+            if t == 0 {
+                self.wrap_to(0);
+            } else {
+                self.seat_keep_gate(t - 1, sc);
+            }
             self.bus.ram[self.reads.speed_counter as usize] = sc;
             self.bus.ram[self.reads.swing_idx as usize] = sw;
             self.ndl_patches();
@@ -1505,7 +2195,9 @@ impl Preview {
     /// song data has in force before `start`, and the decoded-event bytes are cleared as any seat
     /// clears them. Nothing else is touched. No globals reset and no replay: a TEMPO, SWING or
     /// VOLUME row inside the loop stays in force across the wrap, as it would played on. No gate,
-    /// no sounding note, program, effect or filter walker. Not the countdown, so the tick that just
+    /// no sounding note, program, effect or filter walker, and so not the instrument before the voice's
+    /// next note has it: a command standing first, an effect's reset say, goes by the instrument
+    /// sounding, as it does where the exported song loops. Not the countdown, so the tick that just
     /// ran keeps its own length and each voice fetches `start`'s event on its own gatetimer call,
     /// with the lead-in any next note gets. And not the register writes this frame has made.
     ///
@@ -1513,23 +2205,46 @@ impl Preview {
     /// tick one call short (or on the loop-back tick's swing step), replay the globals from tick 0
     /// and drop the frame's writes.
     fn wrap_to(&mut self, start: u32) {
+        self.there = None; // a transport put past the loop's end wraps before it has begun its tick
         let (sc, sw) = (self.bus.ram[self.reads.speed_counter as usize], self.bus.ram[self.reads.swing_idx as usize]);
+        let instr = |v: usize| self.reads.instr as usize + v * VSTRIDE;
+        let (at, sounding) = ([0, 1, 2].map(instr), [0, 1, 2].map(|v| self.bus.ram[instr(v)]));
         if start == 0 {
             self.seat_song_start(sc);
         } else {
             self.seat_keep_gate(start - 1, sc);
+        }
+        for v in 0..3 {
+            let next = self.next_note(v, start);
+            if next.is_some_and(|t| t > start) {
+                self.coming[v] = next.map(|t| (t, self.bus.ram[at[v]]));
+                self.bus.ram[at[v]] = sounding[v];
+            }
         }
         self.bus.ram[self.reads.speed_counter as usize] = sc;
         self.bus.ram[self.reads.swing_idx as usize] = sw;
         self.tick = start;
     }
 
+    /// The tick voice `v`'s first note from `from` on begins at, before the loop's end.
+    fn next_note(&self, v: usize, from: u32) -> Option<u32> {
+        let (mut t, end) = (from, self.loop_range?.1);
+        while t < end {
+            let (_, row) = self.idx.at(v, t)?;
+            if row.dur_left + 1 == row.dur && row.term < 0x7e {
+                return Some(t);
+            }
+            t += row.dur_left as u32 + 1;
+        }
+        None
+    }
+
     /// The read position before tick 0, for a loop back to the song's start, which has no tick
-    /// before it to seat at: what `init` leaves each voice at between its `seqnext` and its first
-    /// fetch. Taken from the player on a scratch copy rather than restated -- the orderlist
-    /// position, sequence and transpose `seqnext` set there -- with the pattern pointer, duration,
-    /// sticky duration, instrument and decoded bytes at the 0 init clears them to before that
-    /// fetch. Then the priming test any seat makes, with the countdown the machine carries.
+    /// before it to seat at: what `init` leaves each voice at, its first event still to be fetched.
+    /// Taken from the player on a scratch copy rather than restated -- the orderlist position,
+    /// sequence and transpose `seqnext` set there -- with the pattern pointer, duration, sticky
+    /// duration, instrument and decoded bytes at the 0 init clears them to. Then the priming test any
+    /// seat makes, with the countdown the machine carries.
     fn seat_song_start(&mut self, at: u8) {
         let scratch = self.inited();
         let period = self.set_tick_period(None);
@@ -1562,6 +2277,10 @@ impl Preview {
         for a in [r.pattptr, r.dur, r.newdur, r.instr].into_iter().chain(r.decoded.iter().copied()) {
             self.bus.ram[(a + b) as usize] = 0;
         }
+        if let Some((_, gdef)) = r.goff {
+            self.bus.ram[(r.gt + b) as usize] = self.bus.ram[(gdef + b) as usize];
+        }
+        self.coming[v] = None;
     }
 
     /// `seat`, with each voice's gate mask put back afterwards. One statement of the difference
@@ -1666,8 +2385,9 @@ impl Preview {
         // tie and whether it ends in a note)
         let mut fire: Vec<(u32, usize, Option<u8>, (u8, bool, bool, bool))> = Vec::new();
         // ticks 0..target-1 have played; tick `target` has not, so its own rows must not fire
+        let order = if self.img.packed.axes.voices_down { [2, 1, 0] } else { [0, 1, 2] };
         for t in 0..target {
-            for v in 0..3 {
+            for v in order {
                 let Some((step, row, looped)) = self.idx.at_pass(v, t) else { continue };
                 if row.dur_left + 1 != row.dur {
                     continue;
@@ -1873,12 +2593,17 @@ impl Preview {
                 if row.next_off == 0 { step.trans_tail } else { step.transpose };
         }
         self.bus.ram[(r.instr + b) as usize] = self.idx.instr(&step, &row, looped);
+        self.coming[v] = None;
         self.bus.ram[(r.gate + b) as usize] = 0xfe;
         // What the fetch decoded for the next event. `chan_tick` zeroes each byte as the event's
         // tick applies it, so between events they are 0 and only a fetch that has already run
-        // holds them -- which the prime re-creates. A machine that seeks never played the event
-        // `init` decoded, so uncleared its tick-0 command stays pending and fires at the first
-        // event after the jump: a TEMPO or SWING the song had left long before.
+        // holds them -- which the prime re-creates. A machine that seeks from the frames ahead of the
+        // song's first step never plays the event it has read there, so uncleared that step's command
+        // stays pending and fires at the first event after the jump: a TEMPO or SWING the song had left
+        // long before.
+        if let Some((_, gdef)) = r.goff {
+            self.bus.ram[(r.gt + b) as usize] = self.bus.ram[(gdef + b) as usize];
+        }
         for &a in &r.decoded {
             self.bus.ram[(a + b) as usize] = 0;
         }
@@ -1920,6 +2645,10 @@ impl Preview {
                 self.prime(v, period, at);
             }
         } else if armed != 0 {
+            if late & 0x80 != 0 {
+                // a fetched note's gatetimer stays where its arming put it until its init
+                self.bus.ram[(r.gt + b) as usize] = keep_g;
+            }
             self.bus.ram[(nd + b) as usize] = if past { late } else { armed };
             if past {
                 self.bus.ram[(r.dur + b) as usize] = 0;
@@ -1954,6 +2683,10 @@ impl Preview {
             return false;
         }
         self.fetch_now(v, at);
+        // a gate-off that waits for the frame before its note, with that frame gone by
+        if at == Some(1) && self.reads.goff.is_some_and(|(a, _)| self.bus.ram[a as usize + v * VSTRIDE] != 0) {
+            self.fetch_now(v, at);
+        }
         true
     }
 
@@ -2068,6 +2801,7 @@ impl Preview {
             self.bus.ram[(a + b) as usize] = cmd;
         }
         let Some(plain) = self.ent.plain else { return };
+        self.struck |= 1 << v;
         // The envelope restarts only on a gate 0 -> 1 edge, and a live note has no hard-restart
         // window to make one: on a voice the chip still holds gated (legato, or a live off posted
         // in the same buffer, which moves only the mask) the note would ride the old envelope.
@@ -2076,9 +2810,15 @@ impl Preview {
         if self.regs[ctl as usize] & 1 != 0 {
             self.poke_sid(ctl, self.regs[ctl as usize] & 0xfe);
         }
+        // The Note start switches are the song's, for the song's notes: a key plays the instrument as it is.
+        let switches = self.reads.nst.map(|a| (a + b) as usize);
+        let kept = switches.map(|a| std::mem::take(&mut self.bus.ram[a]));
         self.cpu.a = note;
         self.cpu.x = (v * VSTRIDE) as u8;
         self.call(plain);
+        if let (Some(a), Some(x)) = (switches, kept) {
+            self.bus.ram[a] = x;
+        }
     }
 
     /// Strike the note held across the tick the machine stands at on `v` again, there, from the
@@ -2086,8 +2826,8 @@ impl Preview {
     /// ties, at the pitch the last tie took it to, with the commands its own step carries but those
     /// a seek replays. It is struck as a live note is (`live_note_cmd`), and the seat stays as the
     /// seek left it: the gatetimer the note init writes, which the seat's fetch test has already
-    /// read, and the sticky instrument are put back. False where nothing is held there -- a note
-    /// struck on that very tick sounds on its own.
+    /// read, the sticky instrument and what a fetch of the seat's own decoded are put back. False
+    /// where nothing is held there -- a note struck on that very tick sounds on its own.
     pub fn chase(&mut self, v: usize) -> bool {
         let is_note = |t: u8| (1..=0x7d).contains(&t);
         let Some((_, row, looped)) = self.idx.at_pass(v, self.tick) else { return false };
@@ -2122,7 +2862,20 @@ impl Preview {
             u = first - 1;
         };
         let b = (v * VSTRIDE) as u16;
-        let keep = [self.reads.gt + b, self.reads.instr + b].map(|a| (a, self.bus.ram[a as usize]));
+        // Over what the song left on the voice, which the instrument runs on with where it has no
+        // program of its own -- a pulse, most of all -- rather than what the seek came from.
+        if let Some(mut t) = self.there.clone().filter(|_| self.struck & 1 << v == 0) {
+            for a in self.reads.voice.iter().filter(|&a| !self.reads.decoder.contains(a)).map(|a| a + b) {
+                if let Some(x) = t.byte(a) {
+                    self.bus.ram[a as usize] = *x;
+                }
+            }
+            for r in b..b + 4 {
+                self.poke_sid(r, t.regs[r as usize]);
+            }
+        }
+        let keep: Vec<(u16, u8)> = [self.reads.gt, self.reads.instr].iter().chain(&self.reads.decoded)
+            .map(|a| (a + b, self.bus.ram[(a + b) as usize])).collect();
         self.live_note_cmd(v, note, rec, cmd);
         for (a, x) in keep {
             self.bus.ram[a as usize] = x;
@@ -2237,9 +2990,8 @@ impl Preview {
     /// decides when; this only says what "clean" is. RAM only -- the next frame publishes it.
     pub fn live_clean_filter(&mut self, v: usize, rec: u8) {
         let p = &self.img.packed;
-        let seizes = p.axes.filter_any || p.owner as usize == v * VSTRIDE as usize;
         let routed = self.reads.fctl.is_some_and(|a| self.bus.ram[a as usize] & (1 << v) != 0);
-        if !seizes || !routed || p.cols.filt.get(rec as usize).is_none_or(|&f| f != 0) {
+        if !self.seizes(v) || !routed || p.cols.filt.get(rec as usize).is_none_or(|&f| f != 0) {
             return;
         }
         let (filter, ftype) = (p.filter, p.ftype);
@@ -2416,25 +3168,26 @@ impl Preview {
     /// becomes `ctl & $0e` -- gate and waveform bits gone, SYNC/RING/TEST kept -- and every other
     /// register of it is left exactly as the player wrote it, because dropping a voice's writes
     /// outright leaves a modulator with no frequency at all, and zeroing the control byte moves the
-    /// voices it modulates.
+    /// voices it modulates. A voice a seek let go (`quiet`) is masked the same way, up to the write that
+    /// opens its gate.
     fn apply_mask(&mut self) {
-        if self.mask == 7 {
+        if self.mask == 7 && self.quiet == 0 {
             return;
         }
         // One statement of the rule, used by both the write log and the register file: two
         // statements of a rule are two things to get wrong.
         let silence = |c: u8| c & 0x0e;
         for v in 0..3u8 {
-            if self.mask & (1 << v) != 0 {
-                continue;
-            }
-            let ctl = 4 + v * 7;
-            for w in self.bus.writes.iter_mut() {
-                if w.1 == ctl {
+            let (bit, ctl) = (1 << v, 4 + v * 7);
+            for w in self.bus.writes.iter_mut().filter(|w| w.1 == ctl) {
+                if w.2 & 1 != 0 {
+                    self.quiet &= !bit;
+                }
+                if self.mask & !self.quiet & bit == 0 {
                     w.2 = silence(w.2);
                 }
             }
-            if (ctl as usize) < self.regs.len() {
+            if self.mask & !self.quiet & bit == 0 {
                 self.regs[ctl as usize] = silence(self.regs[ctl as usize]);
             }
         }
@@ -2444,6 +3197,16 @@ impl Preview {
 /// The effect number of the dispatch table's entry at `name` (`v_fx`'s value for it).
 fn fx_number(img: &Image3, name: &str) -> Option<u8> {
     Some(img.sym.get(name)?.wrapping_sub(*img.sym.get("fxtbl")?) as u8)
+}
+
+/// A speed-table entry, and a pitch line's record, by the number the player holds: from 1.
+fn speed(p: &crate::pack3::Packed, k: u8) -> Option<(u8, u8)> {
+    let k = (k as usize).checked_sub(1)?;
+    Some((*p.spd_l.get(k)?, *p.spd_r.get(k)?))
+}
+
+fn pitch_line(p: &crate::pack3::Packed, k: u8) -> Option<[u16; 3]> {
+    p.bnp.get((k as usize).checked_sub(1)?).copied()
 }
 
 /// The first effect number a bend line runs under: every one from it on is a bend line's, the

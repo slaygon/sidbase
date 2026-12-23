@@ -28,6 +28,7 @@
 //! (`sid_span`).
 use super::image::{self, Image3};
 use super::Opts;
+use crate::edpack3::{Preview, RunUp, StartAt, StartByte};
 use crate::song::Song;
 
 /// Where the player loads when no base is named: the preview's own address, so an export left
@@ -293,33 +294,270 @@ fn compact(song: &Song, o: &mut Opts, player_addr: u16, budget: Option<u16>, for
 
 /// Last clip wins with the loop on: what the export packs is the loop's -- the song from the start
 /// point to the end point, going back to the loop point, with `init` running what is in force at
-/// the start (`Song::export_cut`). The one statement of it, read by every export (`link_in`). The
-/// preview plays the whole song, its loop wrapping it.
+/// the start (`Song::export_cut`) and putting in what playing to it leaves (`start_state`). The one
+/// statement of it, read by every export (`link_in`). The preview plays the whole song, its loop
+/// wrapping it.
 pub fn export_view(song: &Song, o: &mut Opts) -> Result<Option<Song>, String> {
     let Some(cut) = song.export_cut() else { return Ok(None) };
-    let (a, ..) = song.export_range().expect("a cut has a range");
+    let (a, r, b) = song.export_range().expect("a cut has a range");
     o.song_loop = Some(cut.song_loop);
     o.start = cut.start;
     o.swung = cut.swung;
-    // Under INS_ROUTE an instrument select routes the filter (SidFactory2's flag) and no command
-    // carries it, so the routing in force at the start is read off the editor's own replay -- the
-    // seek's -- and carried in as a routing row last: `c_frout` puts it and republishes the control
-    // byte as the select did, from a `flt_last` that is 0 there as at `init`. A command that set the
-    // filter after the last select left the control byte its own, and its row already carries that.
+    o.held = cut.held;
+    o.switched = cut.switched;
+    // What the cut cannot say of itself is the whole song's: its shortest tick, the filter's place in a call,
+    // its pitch bends and fused slides, and what it starts in the middle of.
+    let full = whole(song, (r, b));
+    if let Ok(full) = &full {
+        o.shortest_tick = Some(full.packed.shortest_tick);
+        o.filt_after = full.packed.axes.filt_last;
+        // where the cut plays what the song has on a voice's tick
+        let on = |(v, t): (usize, u32)| cut.stretches.iter().filter(move |&&(f, to, _)| f <= t && t < to).map(move |&(f, _, at)| (v, at + t - f));
+        o.bend_lines = Some(std::sync::Arc::new(full.packed.bend_lines.iter().flat_map(|(&k, &l)| on(k).map(move |k| (k, l))).collect()));
+        o.fused_slides = Some(std::sync::Arc::new(full.packed.fused_slides.iter().flat_map(|(&k, c)| on(k).map(move |k| (k, c.clone()))).collect()));
+    }
     if a > 0 {
-        let full = image::build(song, &Opts::for_song(song, ""), EXPORT_PLAYER_ADDR)?;
-        if full.packed.axes.ins_route {
-            let mut m = crate::edpack3::Preview::new(full)?;
-            m.init();
-            m.seek(a)?;
-            if let (Some(rout), Some(ctl)) = (m.peek("flt_rout"), m.peek_at("play.fctl", 1)) {
-                if rout == ctl {
-                    o.start.push((0, [crate::cmds::FROUTE, rout, 0]));
-                }
-            }
-        }
+        start_state((a, r, b), full?, &cut.song, o)?;
     }
     Ok(Some(cut.song))
+}
+
+// The whole song as the editor plays it, run on to a loop ending past its last clip, with its clips cut
+// at the loop point, where the export has to begin a sequence: a note held through it fetches once more
+// there, a frame a Vibrato waits out.
+fn whole(song: &Song, (r, b): (u32, u32)) -> Result<Image3, String> {
+    let o = Opts { held: song.held_at(&[r]), ..Opts::for_song(song, "") };
+    image::build(&crate::split_clips(&crate::render::run_on(song, b), &[r, b]), &o, EXPORT_PLAYER_ADDR)
+}
+
+/// The editor's machine over the song's loop (`whole`), put at its start point and playing from there,
+/// which is what the export of it is held to.
+pub fn loop_preview(song: &Song) -> Result<Preview, String> {
+    let (a, r, b) = song.export_range().ok_or("the export takes no loop points")?;
+    let mut m = Preview::new(whole(song, (r, b))?)?;
+    m.init();
+    if a > 0 {
+        m.seek(a)?;
+    }
+    m.set_loop(Some((r, b)));
+    Ok(m)
+}
+
+// A machine of an export's image from its first call on, the start bytes put in by hand where its `init`
+// would: no readbacks, since a search plays hundreds.
+struct Trial {
+    bus: crate::cpu6502::Bus,
+    cpu: crate::cpu6502::Cpu,
+    play: u16,
+    regs: [u8; 25],
+    state: std::ops::Range<usize>,
+    operands: Vec<usize>,
+}
+
+impl Trial {
+    fn new(own: &Preview, bytes: &[StartByte]) -> Trial {
+        let sym = |n: &str| own.img.sym(n).expect("every image of the player has it") as usize;
+        let mut t = Trial {
+            bus: crate::cpu6502::Bus::new(), cpu: crate::cpu6502::Cpu::default(), play: sym("play") as u16, regs: own.regs(),
+            state: sym("state_begin")..sym("state_end"),
+            operands: crate::edpack3::LIVE_SMC.iter().filter_map(|&(n, off)| own.img.sym(n).map(|a| (a + off) as usize)).collect(),
+        };
+        t.bus.ram.copy_from_slice(&own.bus.ram[..]);
+        for b in bytes {
+            match t.address(b.at) {
+                Ok(a) => t.bus.ram[a] = b.to,
+                Err(reg) => t.regs[reg] = b.to,
+            }
+        }
+        t
+    }
+
+    // Where a start byte goes in the machine's memory, or the chip's register it is.
+    fn address(&self, at: StartAt) -> Result<usize, usize> {
+        match at {
+            StartAt::State(k) => Ok(self.state.start + k as usize),
+            StartAt::Play(k) => Ok(self.play as usize + k as usize),
+            StartAt::Chip(k) => Err(k as usize),
+        }
+    }
+
+    fn call(&mut self, see: impl FnMut(&crate::cpu6502::Cpu, &crate::cpu6502::Bus)) -> [u8; 25] {
+        self.bus.writes.clear();
+        self.cpu.run_call_seen(&mut self.bus, self.play, see);
+        for &(_, r, x) in &self.bus.writes {
+            self.regs[r as usize] = x;
+        }
+        self.regs
+    }
+
+    // Two machines of one image that play alike from here on, whatever comes.
+    fn stands_as(&self, o: &Trial) -> bool {
+        self.regs == o.regs && self.bus.ram[self.state.clone()] == o.bus.ram[o.state.clone()]
+            && self.operands.iter().all(|&a| self.bus.ram[a] == o.bus.ram[a])
+    }
+}
+
+// The first register two plays of one song are heard to part in on a call. A voice whose gate has not
+// opened since the start (`open`) is not heard, but in the voice it modulates, whose hard sync and ring
+// read its oscillator; nor is the filter before a voice goes through it. Whose `left` says is not asked:
+// a voice's, or the filter's and the volume's, last.
+pub(crate) fn parts(x: &[u8; 25], y: &[u8; 25], open: &mut [bool; 3], left: &[bool; 4]) -> Option<usize> {
+    for v in 0..3 {
+        if (x[7 * v + 4] ^ y[7 * v + 4]) & 1 != 0 && !left[v] {
+            return Some(7 * v + 4);
+        }
+        open[v] |= x[7 * v + 4] & 1 != 0;
+    }
+    for v in (0..3).filter(|&v| !left[v]) {
+        let (b, n) = (7 * v, (v + 1) % 3);
+        if open[v] {
+            if let Some(r) = (b..b + 7).find(|&r| x[r] != y[r]) {
+                return Some(r);
+            }
+        } else if open[n] && x[7 * n + 4] & 0x06 != 0 && (x[b..b + 2] != y[b..b + 2] || (x[b + 4] ^ y[b + 4]) & 0x08 != 0) {
+            return Some(b);
+        }
+    }
+    let through = (0..3).filter(|&v| open[v]).fold(0u8, |m, v| m | 1 << v);
+    let filter = (x[0x17] ^ y[0x17]) & through != 0
+        || x[0x17] & through != 0 && (x[0x15..0x17] != y[0x15..0x17] || (x[0x17] ^ y[0x17]) & 0xf0 != 0);
+    (!left[3] && (filter || x[0x18] != y[0x18])).then_some(0x17)
+}
+
+// The export with every start byte put in beside the song played from its start, `song`: the first
+// register the two are heard to part in, and which of the bytes a call reads before one writes over
+// them. The rest play no part. A call ahead of the start is none of the song's.
+fn beside(own: &Preview, bytes: &[StartByte], song: &[Option<[u8; 25]>], left: &[bool; 4]) -> (Option<usize>, Vec<bool>) {
+    let (mut t, mut open) = (Trial::new(own, bytes), [false; 3]);
+    let mut read: Vec<Option<bool>> = vec![None; bytes.len()];
+    let mut whose = vec![u16::MAX; 0x10000];
+    for (k, b) in bytes.iter().enumerate() {
+        match t.address(b.at) {
+            Ok(a) => whose[a] = k as u16,
+            Err(_) => read[k] = Some(true),
+        }
+    }
+    let part = song.iter().find_map(|want| {
+        let now = t.call(|cpu, bus| {
+            let pc = cpu.pc as usize;
+            let mut look = |a: usize, reads: bool| if whose[a] != u16::MAX {
+                read[whose[a] as usize].get_or_insert(reads);
+            };
+            look(pc + 1, true); // an operand, where the player keeps some of its state
+            if let Some((a, reads)) = crate::cpu6502::reaches(bus.ram[pc], u16::from_le_bytes([bus.ram[pc + 1], bus.ram[pc + 2]]), cpu.x, cpu.y) {
+                look(a as usize, reads);
+            }
+        });
+        parts(want.as_ref()?, &now, &mut open, left)
+    });
+    (part, read.into_iter().map(|r| r == Some(true)).collect())
+}
+
+// Whether the export plays with `some` of the bytes as with all of `put`, over `calls` calls.
+fn plays_as(own: &Preview, put: &[StartByte], some: &[StartByte], calls: usize) -> bool {
+    let (mut x, mut y, mut open) = (Trial::new(own, put), Trial::new(own, some), [false; 3]);
+    for _ in 0..calls {
+        if x.stands_as(&y) {
+            break;
+        }
+        if parts(&x.call(|_, _| {}), &y.call(|_, _| {}), &mut open, &[false; 4]).is_some() {
+            return false;
+        }
+    }
+    true
+}
+
+/// What the song played to the export's start leaves the player that the export's own `init`, seating
+/// the voices and running the commands in force, does not: the sweep the filter is in, the width and the
+/// pitch a later note starts from, the note a gate on opens again. So the export starts as the
+/// editor plays from there (`Preview::seek`), a note held there let go.
+///
+/// The song is played to the start and on from it, through the loop once, and the export beside it with
+/// that whole state put in, carried into its own image. Where the two are still heard to part, the image
+/// lacks what a voice or the filter is in the middle of, which goes along (`StartNeed`); what parts after that
+/// is left, since the export never refuses for its start. Then every byte is taken out again that is not
+/// heard to be gone, which leaves a few of a hundred.
+fn start_state((a, r, b): (u32, u32, u32), full: Image3, cut: &Song, o: &mut Opts) -> Result<(), String> {
+    let mut image = image::build(cut, o, EXPORT_PLAYER_ADDR)?;
+
+    // Two exports in a row are mostly of the same song: the page asks on every change of a setting
+    type Found = (super::StartState, Vec<super::StartNeed>, [bool; 3], Option<u8>);
+    static LAST: std::sync::Mutex<Option<([Vec<u8>; 2], (u32, u32, u32), Found)>> = std::sync::Mutex::new(None);
+    let key = ([full.ram.clone(), image.ram.clone()], (a, r, b));
+    if let Some((k, at, found)) = LAST.lock().unwrap().as_ref() {
+        if (k, at) == (&key.0, &key.1) {
+            (o.start_state, o.start_needs, o.start_held, o.start_lead) = found.clone();
+            return Ok(());
+        }
+    }
+
+    let (mut run, p) = (RunUp::new(full.clone())?, &full.packed);
+    let least = *p.g_voice.iter().max().unwrap();
+    let lead = |gate: u8| super::start_lead(gate.max(least), p.tempo_calls(), Some(p.shortest_tick));
+    let (Some((there, held, lead)), Some(at)) = (run.ahead(a, lead), run.at(a)) else { return Ok(()) };
+    (o.start_held, o.start_lead) = (held, Some(lead));
+    image = image::build(cut, o, EXPORT_PLAYER_ADDR)?;
+    let mut ed = Preview::new(full.clone())?;
+    ed.init();
+    ed.jump(a)?;
+    ed.take_over(at);
+    ed.set_loop(Some((r, b)));
+    ed.to_tick();
+    let (mut heard, mut ticks) = (Vec::new(), (b - a) + (b - r));
+    let mut own = Preview::new(image.clone())?;
+    own.init();
+    while !own.ticks_next() {
+        own.play_call();
+        heard.push(None);
+    }
+    while ticks > 0 {
+        ticks -= ed.ticks_next() as u32;
+        ed.play_call();
+        heard.push(Some(ed.regs()));
+    }
+
+    let mut s = Preview::started(full.clone(), there.clone(), &image)?;
+    let mut left = [false; 4];
+    let read = loop {
+        let (part, read) = beside(&s.own, &s.bytes, &heard, &left);
+        let Some(w) = part.map(|reg| (reg / 7).min(3)) else { break read };
+        let mut with = o.clone();
+        for n in &s.absent[w] {
+            if !with.start_needs.contains(n) {
+                with.start_needs.push(*n);
+            }
+        }
+        let more = with.start_needs.len() > o.start_needs.len();
+        match more.then(|| image::build(cut, &with, EXPORT_PLAYER_ADDR).and_then(|i| Preview::started(full.clone(), there.clone(), &i))) {
+            Some(Ok(started)) => (*o, s) = (with, started),
+            _ => left[w] = true,
+        }
+    };
+
+    let put: Vec<StartByte> = s.bytes.iter().zip(&read).filter(|x| *x.1).map(|x| *x.0).collect();
+    let (mut keep, mut size) = (put.clone(), put.len().div_ceil(2));
+    while size > 0 {
+        let mut k = 0;
+        while k < keep.len() {
+            let mut some = keep.clone();
+            some.drain(k..(k + size).min(keep.len()));
+            if plays_as(&s.own, &put, &some, heard.len()) {
+                keep = some;
+            } else {
+                k += size;
+            }
+        }
+        size /= 2;
+    }
+    for x in &keep {
+        match x.at {
+            StartAt::State(k) => o.start_state.state.push((k, x.to)),
+            StartAt::Play(k) => o.start_state.play.push((k, x.to)),
+            StartAt::Chip(k) => o.start_state.chip.push((k, x.to)),
+        }
+    }
+    *LAST.lock().unwrap() = Some((key.0, key.1, (o.start_state.clone(), o.start_needs.clone(), o.start_held, o.start_lead)));
+    Ok(())
 }
 
 /// `link`, laid out as `lay` asks.
@@ -916,10 +1154,12 @@ fn manifest(song: &Song, l: &Linked, stub: Option<u16>, file: Option<(u32, u32)>
     let passes = im.sym("ms_i");
     let mut clock = serde_json::json!({
         "counter": format!("${:04x}", sym("speed_counter")?),
+        "lead": im.packed.start_lead as u32 * if passes.is_some() { l.calls as u32 } else { 1 },
         "beat_ticks": song.params.beat_ticks.max(1),
         "beats_per_bar": song.params.time_sig[0].max(1),
         "note": format!("read before each play call: when counter holds 1{}, the call starts the song's next \
-                         tick, tick 0 the first after init. TEMPO and SWING commands change the calls a tick \
+                         tick, tick 0 the first after init. lead is the play calls ahead of it, where the \
+                         first notes' hard restart runs. TEMPO and SWING commands change the calls a tick \
                          takes, and the counter with them. Tick t starts a beat where t % beat_ticks is 0, \
                          and a bar where t % (beat_ticks * beats_per_bar) is 0, as the editor's metronome \
                          clicks, and the count runs on past the song's end as the clicks do. The Clock's Bars \
@@ -952,83 +1192,44 @@ fn manifest(song: &Song, l: &Linked, stub: Option<u16>, file: Option<(u32, u32)>
     Ok(manifest)
 }
 
-/// What `start_probe` compared: the export's calls, and the voices that began a note in them.
+/// What `start_probe` compared: the calls, and the voices heard in them.
 #[derive(Debug, PartialEq)]
 pub struct StartProbe {
     pub calls: usize,
     pub voices: usize,
 }
 
-/// The export from its start point against the editor seeking there with its loop on, call for
-/// call through two wraps: the check the start is held to. The editor's seek leads into its first tick so each voice fetches on its own frame,
-/// where the export's `init` fetches and its first call is a tick, as a song's top always is -- so the
-/// ticks are compared from each one's first, and so are each voice's registers once the export has
-/// begun a note on it (two calls on, past the note's first frame): what rang into the start is left
-/// out where the seek lets it go, and a voice's filter routing with it, since the note's own select
-/// sets that. The filter's and the volume's registers move once a frame as well -- a program a
-/// carried command started walks from each one's first call -- so each is compared frame for frame
-/// until a tick takes it over, a note seizing the filter, and tick for tick from there to the end.
-///
-/// Not `strict`, the voices and the filter's routing after the first tick go uncompared: where a
-/// pitch program carries across notes (`WAVE_ACC`, `ARP_TAB`) or a select routes the filter at a
-/// later note (`INS_ROUTE`), what played before the start reaches past the first note, and the
-/// export leaves it out. The routing the start carries in is compared whole on the first tick either
-/// way.
-pub fn start_probe(song: &Song, strict: bool) -> Result<StartProbe, String> {
-    let (a, r, b) = song.export_range().ok_or("the export takes no loop points")?;
+/// The export from its start point against the editor playing from there with its loop on, call for call
+/// through two wraps: every tick on one call, and every register of what is heard (`parts`).
+pub fn start_probe(song: &Song) -> Result<StartProbe, String> {
+    starts_as(song, link(song, EXPORT_PLAYER_ADDR)?.image)
+}
+
+// `start_probe` of an image made for `song`'s export.
+pub(crate) fn starts_as(song: &Song, image: Image3) -> Result<StartProbe, String> {
+    let mut ed = loop_preview(song)?;
     let (back, end) = song.export_cut().ok_or("the export takes no loop points")?.song_loop;
-    let l = link(song, EXPORT_PLAYER_ADDR)?;
-    // two wraps, at the longest tick a swing can make
-    let n = (end + 2 * (end - back)) as usize * (song.params.speed as usize + 8) * l.calls.max(1) as usize;
-    let mut m = crate::edpack3::Preview::new(l.image)?;
+    let mut m = Preview::new(image)?;
     m.init();
-    let mut ed = crate::preview_for(&crate::split_clips(song, &[a, r, b]))?;
-    ed.set_loop(Some((r, b)));
-    ed.seek(a)?;
-    // each call as (did a tick begin, the chip's registers after it), from a file of zeros
-    let run = |m: &mut crate::edpack3::Preview, n: usize| -> Vec<(bool, [u8; 25])> {
-        let mut file = [0u8; 25];
-        (0..n).map(|_| {
-            let was = m.tick();
-            m.play_call();
-            for &(_, reg, v) in &m.bus.writes {
-                if (reg as usize) < 25 {
-                    file[reg as usize] = v;
-                }
-            }
-            (m.tick() != was, file)
-        }).collect()
-    };
-    let (x, y) = (run(&mut m, n), run(&mut ed, n + 256));
-    let i0 = x.iter().position(|c| c.0).ok_or("the export never ticks")?;
-    let j0 = y.iter().position(|c| c.0).ok_or("the editor never ticks")?;
-    let d = j0.checked_sub(i0).filter(|&d| d < 256).ok_or("the export's first tick comes after the editor's")?;
-    let mut begun = [usize::MAX; 3];
-    let mut ticked = [false; 5];
-    for c in 0..n {
-        let ((tx, fx), (ty, fy)) = (x[c], y[c + d]);
-        if c >= i0 && tx != ty {
-            return Err(format!("call {c}: a tick {tx} on the export and {ty} on the editor"));
+    // a seek leads into its tick, and so does an export
+    ed.to_tick();
+    m.to_tick();
+    let (mut open, mut calls, mut ticks) = ([false; 3], 0, end + 2 * (end - back));
+    while ticks > 0 {
+        let tick = (m.ticks_next(), ed.ticks_next());
+        if tick.0 != tick.1 {
+            return Err(format!("call {calls}: a tick {} on the export and {} on the editor", tick.0, tick.1));
         }
-        for v in 0..3 {
-            if begun[v] == usize::MAX && fx[4 + 7 * v] & 1 != 0 {
-                begun[v] = c + 2;
-            }
-            if strict && c >= begun[v] && fx[7 * v..7 * v + 7] != fy[7 * v..7 * v + 7] {
-                return Err(format!("call {c}: voice {v} {:02x?} on the export, {:02x?} on the editor", &fx[7 * v..7 * v + 7], &fy[7 * v..7 * v + 7]));
-            }
+        ticks -= tick.1 as u32;
+        m.play_call();
+        ed.play_call();
+        let (x, y) = (m.regs(), ed.regs());
+        if let Some(r) = parts(&y, &x, &mut open, &[false; 4]) {
+            let of = if r < 0x15 { r / 7 * 7..r / 7 * 7 + 7 } else { 0x15..0x19 };
+            return Err(format!("call {calls}: $d4{r:02x} of {:02x?} on the export, {:02x?} on the editor", &x[of.clone()], &y[of]));
         }
-        // the routing the start carries in is whole on its first tick, before a note's select moves it
-        let routed = if c == i0 { 0x0f } else if strict { (0..3).filter(|&v| c >= begun[v]).fold(0u8, |m, v| m | 1 << v) } else { 0 };
-        let fields = |f: &[u8; 25]| [f[0x15], f[0x16], f[0x17] & 0xf0, f[0x17] & routed, f[0x18]];
-        let (xf, by_call, by_tick) = (fields(&fx), fields(&y[c].1), fields(&fy));
-        for k in 0..5 {
-            ticked[k] |= xf[k] != by_call[k];
-            if ticked[k] && xf[k] != by_tick[k] {
-                return Err(format!("call {c}: the filter and volume {:02x?} on the export, {:02x?} on the editor", &fx[0x15..], &fy[0x15..]));
-            }
-        }
+        calls += 1;
     }
-    Ok(StartProbe { calls: n, voices: begun.iter().filter(|&&s| s != usize::MAX).count() })
+    Ok(StartProbe { calls, voices: open.iter().filter(|&&o| o).count() })
 }
 

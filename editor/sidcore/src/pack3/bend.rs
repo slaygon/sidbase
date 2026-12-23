@@ -346,8 +346,9 @@ pub fn pitch_line(f0: u16, tq: u16, calls: u32, cap: f64) -> Option<(u16, u16, f
 }
 
 /// Every voice's lines. A breakpoint that starts no line -- the last of its run, or the far end of
-/// a flat one -- is taken off its step, so it costs the stream nothing. `tick_len` is the frames in
-/// an absolute tick; `rt_skip0` says the effect also runs on a tick's own frame.
+/// a flat one -- gets none, and the caller takes it off its step, so it costs the stream nothing.
+/// `tick_len` is the frames in an absolute tick; `rt_skip0` says the effect also runs on a tick's own
+/// frame.
 ///
 /// A line's rate is its distance over the effect calls it gets: `measured` where a probe run of the
 /// image counted them (`image::build_caps`), else worked out from the tick lengths -- which cannot
@@ -369,7 +370,7 @@ pub fn pitch_line(f0: u16, tq: u16, calls: u32, cap: f64) -> Option<(u16, u16, f
 /// Under `layered` (the song's Layered pitch) every line is a `Line::Layered`, imported slides' dots
 /// and `pitch`'s lines included, and none is measured: its walk takes a step on every call but a
 /// tick's own whatever the frame rule, so the tick lengths count its calls exactly.
-pub(super) fn lower(entries: &mut [Vec<Entry>; 3], ftab: &[u32], top: usize, tick_len: &dyn Fn(u32) -> u32,
+pub(super) fn lower(entries: &[Vec<Entry>; 3], ftab: &[u32], top: usize, tick_len: &dyn Fn(u32) -> u32,
                     rt_skip0: bool, late: bool, probe: bool, measured: Option<&Measured>, pitch: bool,
                     layered: bool) -> Result<(Lines, Vec<Span>), String> {
     let mut lines = Lines::new();
@@ -463,14 +464,6 @@ pub(super) fn lower(entries: &mut [Vec<Entry>; 3], ftab: &[u32], top: usize, tic
             }, measured_line.is_none_or(|(n, _)| n > 0)));
             lines.insert((v, s.from), line);
             spans.push(Span { v, from: s.from, to: s.to, fq: s.fq });
-        }
-        // A stored breakpoint that starts no line comes off its step.
-        for e in entries[v].iter_mut() {
-            for i in 0..e.cl.len() / 3 {
-                if e.cl[3 * i] == crate::cmds::BND && !lines.contains_key(&(v, e.t0 + i as u32)) {
-                    e.cl[3 * i..3 * i + 3].fill(0);
-                }
-            }
         }
     }
     Ok((lines, spans))

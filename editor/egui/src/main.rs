@@ -307,7 +307,6 @@ fn run_import() -> Option<i32> {
     let opts = sidcore::import::Options {
         subtune: flag("--subtune=").unwrap_or(0) as usize,
         multiplier: flag("--multiplier=").map(|v| v as u32),
-        goc_filt_stop: std::env::var("GOC_FILT_STOP").as_deref() == Ok("1"),
     };
     let what = sidcore::import::detect(&raw).map_or("unknown", |f| f.name());
     match sidcore::import::import(&raw, &opts) {

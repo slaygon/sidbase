@@ -341,9 +341,9 @@ pub fn render(
     // the tail's cycles still to run, once the song has ended
     let mut tail: Option<u64> = None;
     // A seek stands where playing to the start stood, a few frames before it begins -- its notes'
-    // hard restart among them -- and a render begins on its beat: the chips clock those frames, and
-    // their samples go.
-    let mut lead = spec.start > 0;
+    // hard restart among them -- and so does a song at its top (`START_LEAD`). A render begins on its beat:
+    // the chips clock those frames, and their samples go.
+    let mut lead = !m.ticks_next();
     let mut frames = 0u32;
     // the cues met, and the samples of an output made so far
     let (mut cues, mut made) = (Vec::new(), 0u64);

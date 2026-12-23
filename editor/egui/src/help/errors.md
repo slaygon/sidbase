@@ -27,6 +27,7 @@ Two commands that set the same thing on the same step **compete**: the player ru
 - the voice's one effect - **FX.**, **VIB**, **VBC** and a bend point
 - the waveform program, and the pulse program - **RPT**'s
 - the voice's arpeggio - **ARP**
+- one of the switches for how the voice's notes start - **NST**
 
 The tempo, the volume and the filter are the song's, so they compete across the voices and with the global automation lane; the rest are a voice's own and compete only on that voice: in its clips, on its automation lane (the **Voice lane** row) and with its notes.
 
@@ -60,11 +61,11 @@ The tick double-clicked holds an event already, so the new one went on the next 
 
 ### L04 Not moved to the other row
 
-In the clip editor, a command dragged from the **CMD** row onto the **Voice lane** row goes onto the voice's automation lane wherever the song plays its step, and runs there as the step's second command, as it ran in the clip; an event dragged the other way goes into the clip only where every place the song plays its step has the same event, so nothing anywhere starts or stops playing it. This one cannot: the voice's automation lane takes no such command (it takes **MRK**, **ADS**, **AD.**, **SR.**, **CTO**, **FX.**, **RPT**, **VIB** and **ARP**); a clip on top covers the step, so it does not play here; the lane has an event already where the song plays the step elsewhere; or the clip plays the step somewhere its lane has no such event. The marks stay where they last could be.
+In the clip editor, a command dragged from the **CMD** row onto the **Voice lane** row goes onto the voice's automation lane wherever the song plays its step, and runs there as the step's second command, as it ran in the clip; an event dragged the other way goes into the clip only where every place the song plays its step has the same event, so nothing anywhere starts or stops playing it. This one cannot: the voice's automation lane takes no such command (it takes **MRK**, **ADS**, **AD.**, **SR.**, **CTO**, **FX.**, **RPT**, **VIB**, **ARP** and **NST**); a clip on top covers the step, so it does not play here; the lane has an event already where the song plays the step elsewhere; or the clip plays the step somewhere its lane has no such event. The marks stay where they last could be.
 
 ### L05 Not on this lane
 
-A command typed into an automation lane's column in **Tracker** that the lane does not take. A voice's lane takes **MRK**, **ADS**, **AD.**, **SR.**, **CTO**, **FX.**, **RPT**, **VIB** and **ARP**; the global lane **TMP**, **VOL**, **FLT**, **SWG** and **CTO**. The cell stays as it was: put the command in the clip's command column, or on the lane that takes it.
+A command typed into an automation lane's column in **Tracker** that the lane does not take. A voice's lane takes **MRK**, **ADS**, **AD.**, **SR.**, **CTO**, **FX.**, **RPT**, **VIB**, **ARP** and **NST**; the global lane **TMP**, **VOL**, **FLT**, **SWG** and **CTO**. The cell stays as it was: put the command in the clip's command column, or on the lane that takes it.
 
 ## Velocity
 
@@ -178,6 +179,10 @@ The key you listened onto an action was another action's in the same view, where
 
 **Play the clip** (`F3` as SIDbase ships) plays a clip round and round, and there was none to play: none open in the clip editor, none selected on the timeline, and none under the playhead on the voice you last clicked - in Tracker, none under the cursor. Click a clip, or open one, and press it again.
 
+### K03 No record range to play
+
+**Play the record range** (`Shift+F3` as SIDbase ships) plays the record range round and round, and the song has none. Shift+drag in the strip above the ruler to draw one, and press it again.
+
 ## Files
 
 What became of a file picked in the file window, or dropped on SIDbase's window. None of these changes the song, and a file that could not be written is most often in a folder SIDbase may not write to, or on a full disk.
@@ -204,7 +209,7 @@ The file dropped on the window is not one SIDbase opens. A song (`.sidbase`) ope
 
 ### F06 Song not opened
 
-The song picked, or dropped on the window, could not be opened: a file that could not be read, one that is not a SIDbase song, or one saved by a newer SIDbase.
+The song picked, dropped on the window, or gone back to with **File > Revert to Latest Save** could not be opened: a file that could not be read, one that is not a SIDbase song, or one saved by a newer SIDbase. A revert that could not open its file leaves the song as it was.
 
 ### F07 Song not saved
 
@@ -259,6 +264,16 @@ The interface driver picked under **Device** did not open, so Windows audio play
 An interface driver runs inside SIDbase, so a fault in the driver can close SIDbase as well. The one in the message was being opened when SIDbase closed, so SIDbase has started on Windows audio instead of running into it again. Pick it again under **Device** to give it another try. If it closes SIDbase again, its maker may have a newer version.
 
 The message also appears when a driver does not answer at all. Nothing plays then until you start SIDbase again, which it does on Windows audio.
+
+### D05 USBSID-Pico not playing
+
+The board picked under **Preferences > USBSID-Pico > Plays on** did not play, or stopped, so the emulated chip plays; the reason follows the code. Most often the board is unplugged, or another program is using it - a player, or the board's configuration page in a browser. Pick its SID again to give it another try. The message goes by itself once the board plays.
+
+A board whose firmware has just been updated, or whose chips have been changed, waits for them to be confirmed in its own configuration tool and plays nothing until then. Confirming sets the voltage each socket gets, so SIDbase leaves it to that tool.
+
+On Linux the system has to let you use the board: a file in `/etc/udev/rules.d/` - `69-usbsid.rules`, say - holding this line does it, once the board is plugged in again.
+
+    SUBSYSTEM=="usb", ATTR{idVendor}=="cafe", ATTR{idProduct}=="4011", TAG+="uaccess"
 
 ## New Instance
 

@@ -14,6 +14,8 @@ flacenc = { version = "0.5", default-features = false }
 midly = { version = "0.5", default-features = false, features = ["std"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# The USBSID-Pico (`usbsid.rs`): pure Rust on every platform, so nothing links libusb.
+nusb = "0.2"
 
 # Windows builds take cpal's host for audio interfaces' own drivers too: asio-sys builds it against
 # Steinberg's SDK (GPLv3), fetched at build time unless CPAL_ASIO_DIR names a copy, with libclang

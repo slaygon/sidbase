@@ -41,9 +41,6 @@ impl Format {
 pub struct Options {
     pub subtune: usize,
     pub multiplier: Option<u32>,
-    /// a GT filter program that stops on a set row parks on that row rather than on a hold row
-    /// appended after it (`gt::extract_filt_curve`); off unless a caller asks for it
-    pub goc_filt_stop: bool,
 }
 
 /// Which importer a file belongs to, read from its own first bytes.
@@ -68,12 +65,39 @@ pub fn detect(raw: &[u8]) -> Option<Format> {
 /// file with its first three parts on the voices (`midi::import` takes the import page's settings).
 pub fn import(raw: &[u8], o: &Options) -> Result<(serde_json::Value, Notes), String> {
     match detect(raw) {
-        Some(Format::Gt) => gt::import(raw, o.subtune, o.multiplier, o.goc_filt_stop),
+        Some(Format::Gt) => gt::import(raw, o.subtune, o.multiplier),
         Some(Format::Sf2) => sf2::import(raw),
         Some(Format::Swm) => swm::import_subtune(raw, o.subtune),
         Some(Format::Midi) => midi::import(raw, &midi::Settings::default()),
         None => Err(NOT_IMPORTABLE.into()),
     }
+}
+
+/// What a program has frame by frame, and the frame it comes back to, as a lane: its steps, the one its loop
+/// comes back to and its Speed byte. The first step is the note's first frame and lasts no longer
+/// (`pack3::wave::lane_walk`). The others are all as long as the values allow, 16 frames at most, and the loop
+/// is the shortest there is, from as early as the values repeat. One that never moves is one step.
+pub(crate) fn folded<T: PartialEq + Copy>(frames: &[T], rep: usize) -> (Vec<T>, usize, u8) {
+    fn gcd(a: usize, b: usize) -> usize {
+        if b == 0 { a } else { gcd(b, a % b) }
+    }
+    let lap = &frames[rep..];
+    let period = (1..lap.len()).find(|&p| lap.len() % p == 0 && (p..lap.len()).all(|i| lap[i] == lap[i - p])).unwrap_or(lap.len());
+    let at = |f: usize| if f < rep { frames[f] } else { lap[(f - rep) % period] };
+    let mut entry = rep.max(1);
+    while entry > 1 && at(entry - 1) == at(entry - 1 + period) {
+        entry -= 1;
+    }
+    if (entry, period) == (1, 1) && at(0) == at(1) {
+        return (vec![at(0)], 0, 0);
+    }
+    // A step begins where a value does and where the loop goes round. A loop of one value lasts as long as it is let.
+    let end = entry + period;
+    let begins = (2..end).filter(|&f| f == entry || at(f) != at(f - 1)).chain((period > 1).then_some(end));
+    let apart = begins.map(|f| f - 1).fold(0, gcd).max(1);
+    let long = (1..=16).rev().find(|n| apart % n == 0).unwrap_or(1);
+    let data = std::iter::once(at(0)).chain((1..end).step_by(long).map(at)).collect();
+    (data, 1 + (entry - 1) / long, ((long - 1) << 4) as u8)
 }
 
 /// What an import could not carry as it was, kind by kind in the order first met: the import

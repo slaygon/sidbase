@@ -1,9 +1,10 @@
 //! GoatTracker import.
 //!
 //! The container half reads the header, orderlists and tempo in `gsong.c loadsong`'s shape; the
-//! table walkers, the decision layer and the lowering follow. GT's command triples go onto the
+//! table walkers and the lowering follow. GT's command triples go onto the
 //! step directly rather than through a deduped table.
 
+use super::folded;
 use std::collections::BTreeMap;
 
 /// GT command numbers (GTUltra's `src/gcommon.h`).
@@ -411,10 +412,21 @@ pub fn parse(raw: &[u8], subtune: usize, mult_override: Option<u32>) -> Result<C
 
 // ==== the table walkers ====
 //
-// GT keeps four tables of (left, right) byte pairs, walked from a 1-based pointer. Every walker
-// shares the same trap set: a $ff jump whose right side is a 1-based destination (0 = stop), a
-// self-jump that parks rather than loops, a fall-through into rows already emitted, and a row
-// index that can run off the end of the table.
+// GT keeps four tables of (left, right) byte pairs, walked from a 1-based pointer. A program is followed
+// until it is back at a row it has run, with whatever that row does not set itself as it was then.
+
+/// The row a program at `r` runs and its two columns, or `None` where it has stopped. A $ff jumps to the 1-based row its
+/// right side says, 0 to stop, and the row it lands on is run as a row, were it another $ff. GoatTracker's tables are 255
+/// rows in memory, those past what the song has of them all 0.
+fn runs(l: &[u8], r_tbl: &[u8], r: usize) -> Option<(usize, u8, u8)> {
+    let cell = |r: usize| (l.get(r).copied().unwrap_or(0), r_tbl.get(r).copied().unwrap_or(0));
+    let at = match cell(r) {
+        (0xff, n) => (n as usize).wrapping_sub(1),
+        _ => r,
+    };
+    let (v, n) = cell(at);
+    (at < 255).then_some((at, v, n))
+}
 
 /// The editor's curve-row shape, shared with the SF2 import: one format, one type.
 pub use super::sf2::CurveRow;
@@ -439,15 +451,6 @@ pub fn map_note(n: u8) -> Option<(u8, u8)> {
     }
 }
 
-/// GT's 12-bit pulse width -> our 8-bit lane value. $7f is the packed flat table's loop marker,
-/// so it is nudged here, before both walks see it.
-pub fn to_native_8(v12: u16) -> u8 {
-    let v = ((v12 >> 4) & 0xff) as u8;
-    if v == 0x7f { 0x7e } else { v }
-}
-
-const HOLD_LAST: i64 = -1;
-
 /// A frame of a wave program: (waveform or hold, note column or hold).
 pub type WaveFrame = (Option<u8>, Option<(u8, u8)>);
 
@@ -460,67 +463,46 @@ pub fn extract_wave_program(
     l: &[u8], r_tbl: &[u8], wptr: u8, firstwave: u8,
 ) -> (Vec<WaveFrame>, usize, usize) {
     let mut frames: Vec<WaveFrame> = Vec::new();
-    let mut row_start: std::collections::HashMap<i64, usize> = std::collections::HashMap::new();
-    let mut rep: Option<i64> = None;
-    let mut hops = 0;
-    let mut r: i64 = wptr as i64 - 1;
-    let mut n_embedded_cmd = 0usize;
-    while frames.len() < 1024 && hops < 64 {
-        if r < 0 || r as usize >= l.len() {
+    // By row and by what it finds there: a row that keeps the waveform or the pitch has another to
+    // keep on a later lap, wherever the rows before it on that lap set one.
+    let mut seen: std::collections::HashMap<(usize, WaveFrame), usize> = Default::default();
+    let mut found: WaveFrame = (None, None);
+    let mut cmds: std::collections::BTreeSet<usize> = Default::default();
+    let mut rep: Option<usize> = None;
+    let mut r = (wptr as usize).wrapping_sub(1);
+    while let Some((at, v, n)) = runs(l, r_tbl, r).filter(|_| frames.len() < 2048) {
+        if let Some(&i) = seen.get(&(at, found)) {
+            rep = Some(i);
             break;
         }
-        let (v, n) = (l[r as usize], r_tbl[r as usize]);
-        if v == 0xff {
-            hops += 1;
-            if n == 0 {
-                rep = Some(HOLD_LAST);
-                break;
+        seen.insert((at, found), frames.len());
+        match v {
+            0x00..=0x0f => {
+                frames.extend(vec![(None, None); v as usize]);
+                frames.push((None, map_note(n)));
             }
-            let d = n as i64 - 1;
-            if d == r {
-                rep = Some(HOLD_LAST);
-                break;
-            }
-            if let Some(&i) = row_start.get(&d) {
-                rep = Some(i as i64);
-                break;
-            }
-            r = d;
-            continue;
-        }
-        if let Some(&i) = row_start.get(&r) {
-            rep = Some(i as i64);
-            break;
-        }
-        row_start.insert(r, frames.len());
-        if v <= 0x0f {
-            for _ in 0..v {
+            0x10..=0xdf => frames.push((Some(v), map_note(n))),
+            0xe0..=0xef => frames.push((Some(v & 0x0f), map_note(n))),
+            0xf0..=0xfe => {
+                cmds.insert(at);
                 frames.push((None, None));
             }
-            frames.push((None, map_note(n)));
-        } else if v <= 0xdf {
-            frames.push((Some(v), map_note(n)));
-        } else if v <= 0xef {
-            frames.push((Some(v & 0x0f), map_note(n)));
-        } else {
-            n_embedded_cmd += 1;
-            frames.push((None, None));
+            0xff => frames.push((None, map_note(n))),
         }
-        r += 1;
+        let &(w, p) = frames.last().unwrap();
+        found = (w.or(found.0), p.or(found.1));
+        r = at + 1;
     }
     if frames.is_empty() {
         frames.push((None, None));
     }
-    let mut rep = match rep {
-        Some(i) if i != HOLD_LAST => i as usize,
-        _ => {
-            // A stopped program executes its last row once and never again, so the lane's loop
-            // must sit on a hold frame with no note column -- looping the row itself would fire
-            // its note column every frame.
-            frames.push((None, None));
-            frames.len() - 1
-        }
-    };
+    let mut rep = rep.unwrap_or_else(|| {
+        // A stopped program executes its last row once and never again, so the lane's loop
+        // must sit on a hold frame with no note column -- looping the row itself would fire
+        // its note column every frame.
+        frames.push((None, None));
+        frames.len() - 1
+    });
     // GT's wave program starts one frame late: the trigger frame writes `firstwave` and the note's
     // own pitch and jumps to NEXTCHN, so WAVEEXEC first runs on the frame after. The firstwave is
     // written raw, as GoatTracker writes it -- $09 is gate+test with no waveform, and that is what
@@ -534,318 +516,109 @@ pub fn extract_wave_program(
     };
     frames.insert(0, (Some(gate), Some((0, 0))));
     rep += 1; // every row shifted; the gate frame is never looped to
-    (frames, rep, n_embedded_cmd)
-}
-
-/// GT PTBL walk from 1-based `pptr`, one 8-bit value per frame (gplay.c:1108-1157).
-///
-/// $8X sets a 12-bit width and takes one frame; $01-$7f is a ramp adding the signed right side
-/// every frame for `left` frames; $ff jumps. A left side of $00 is degenerate -- the driver never
-/// advances off it -- so it holds the last value.
-pub fn extract_pulse_program(l: &[u8], r_tbl: &[u8], pptr: u8) -> (Vec<u8>, usize) {
-    let mut frames: Vec<u16> = Vec::new();
-    let mut row_start: std::collections::HashMap<i64, usize> = std::collections::HashMap::new();
-    let mut rep: Option<i64> = None;
-    let (mut hops, mut cur, mut r) = (0, 0u16, pptr as i64 - 1);
-    while frames.len() < 1024 && hops < 64 {
-        if r < 0 || r as usize >= l.len() {
-            break;
-        }
-        let (v, n) = (l[r as usize], r_tbl[r as usize]);
-        if v == 0xff {
-            hops += 1;
-            if n == 0 {
-                rep = Some(HOLD_LAST);
-                break;
-            }
-            let d = n as i64 - 1;
-            if d == r {
-                rep = Some(HOLD_LAST);
-                break;
-            }
-            if let Some(&i) = row_start.get(&d) {
-                rep = Some(i as i64);
-                break;
-            }
-            r = d;
-            continue;
-        }
-        if let Some(&i) = row_start.get(&r) {
-            rep = Some(i as i64);
-            break;
-        }
-        row_start.insert(r, frames.len());
-        if v >= 0x80 {
-            cur = (((v & 0x0f) as u16) << 8) | n as u16;
-            frames.push(cur);
-        } else if v == 0 {
-            rep = Some(HOLD_LAST);
-            break;
-        } else {
-            let step = if n >= 0x80 { n as i32 - 0x100 } else { n as i32 };
-            for _ in 0..v {
-                cur = ((cur as i32 + step) & 0xfff) as u16;
-                frames.push(cur);
-            }
-        }
-        r += 1;
-    }
-    if frames.is_empty() {
-        frames.push(0);
-    }
-    let rep = match rep {
-        Some(i) if i != HOLD_LAST => i as usize,
-        _ => frames.len() - 1,
-    };
-    (frames.into_iter().map(to_native_8).collect(), rep)
+    (frames, rep, cmds.len())
 }
 
 /// The same PTBL walk kept as the polyline GT already stores. GT's rows are our rows, so nothing
 /// is approximated: the width keeps all 12 bits and the frame counts are GT's own.
 pub fn extract_pulse_curve(l: &[u8], r_tbl: &[u8], pptr: u8) -> (Vec<CurveRow>, usize) {
     let mut rows: Vec<CurveRow> = Vec::new();
-    let mut row_start: std::collections::HashMap<i64, usize> = std::collections::HashMap::new();
+    let mut seen: std::collections::HashMap<usize, usize> = Default::default();
     let mut rep: Option<usize> = None;
-    let (mut hops, mut r) = (0, pptr as i64 - 1);
-    while rows.len() < 120 && hops < 64 {
-        if r < 0 || r as usize >= l.len() {
-            break;
-        }
-        let (v, n) = (l[r as usize], r_tbl[r as usize]);
-        if v == 0xff {
-            hops += 1;
-            if n == 0 {
-                // `$ff 00` stops the program and the width holds. A last Ramp repeated would ramp
-                // on, so a zero-ramp tail is pack3's stop; a last Set repeated already settles.
-                if matches!(rows.last(), Some(CurveRow::Ramp { .. })) {
-                    rows.push(CurveRow::Ramp { d: 0, n: 1 });
-                }
-                rep = Some(rows.len().saturating_sub(1));
-                break;
-            }
-            let d = n as i64 - 1;
-            if d == r {
-                rep = Some(rows.len().saturating_sub(1));
-                break;
-            }
-            if let Some(&i) = row_start.get(&d) {
-                rep = Some(i);
-                break;
-            }
-            r = d;
-            continue;
-        }
-        if let Some(&i) = row_start.get(&r) {
+    let mut r = (pptr as usize).wrapping_sub(1);
+    while let Some((at, v, n)) = runs(l, r_tbl, r) {
+        if let Some(&i) = seen.get(&at) {
             rep = Some(i);
             break;
         }
-        row_start.insert(r, rows.len());
-        if v >= 0x80 {
-            rows.push(CurveRow::Set((((v & 0x0f) as u16) << 8) | n as u16));
-        } else if v == 0 {
-            rep = Some(rows.len().saturating_sub(1));
-            break;
-        } else {
-            let step = if n >= 0x80 { n as i32 - 0x100 } else { n as i32 };
-            let mut left = v as u32;
-            while left > 0 {
-                // a duration byte stops below the $7f marker
-                let take = left.min(0x7e);
-                rows.push(CurveRow::Ramp { d: step, n: take });
-                left -= take;
-            }
+        seen.insert(at, rows.len());
+        rows.push(match v {
+            0 => break, // a ramp of no frames, which the driver never leaves
+            0x80.. => CurveRow::Set((((v & 0x0f) as u16) << 8) | n as u16),
+            _ => CurveRow::Ramp { d: (n as i8) as i32, n: v as u32 },
+        });
+        r = at + 1;
+    }
+    let rep = rep.unwrap_or_else(|| {
+        // A program that stops holds the width. A last Ramp repeated would ramp on, so a zero-ramp
+        // tail is pack3's stop; a last Set repeated already settles.
+        match rows.last() {
+            None => rows.push(CurveRow::Set(0)),
+            Some(CurveRow::Ramp { .. }) => rows.push(CurveRow::Ramp { d: 0, n: 1 }),
+            Some(CurveRow::Set(_)) => {}
         }
-        r += 1;
-    }
-    if rows.is_empty() {
-        rows.push(CurveRow::Set(0));
-    }
-    let rep = rep.unwrap_or(rows.len() - 1);
-    (rows.clone(), rep.min(rows.len() - 1))
+        rows.len() - 1
+    });
+    (rows, rep)
 }
 
-/// GT FTBL walk from 1-based `fptr`, one (cutoff, ctl) per frame (gplay.c:386-428).
+/// GT FTBL walk from 1-based `fptr` (gplay.c's filter code, ahead of its channels), kept as the polyline GT already
+/// stores: $00 sets the cutoff from the right side, $01-$7f ramps it for `left` frames, $80-$f0 sets the passband and
+/// $d417 -- and if the next row is a $00 it runs on the same frame -- $ff jumps.
 ///
-/// $00 sets the cutoff from the right side, $01-$7f ramps it for `left` frames, $80-$f0 sets the
-/// passband and $d417 -- and if the next row is a $00 it runs on the same frame -- $ff jumps.
-pub fn extract_filt_program(
-    l: &[u8], r_tbl: &[u8], fptr: u8,
-) -> (Vec<(u8, Option<u8>)>, usize, Option<u8>) {
-    let mut frames: Vec<(u8, Option<u8>)> = Vec::new();
-    let mut row_start: std::collections::HashMap<i64, usize> = std::collections::HashMap::new();
-    let mut rep: Option<i64> = None;
-    let (mut hops, mut r) = (0, fptr as i64 - 1);
-    let (mut cur, mut ctl, mut d417): (u8, Option<u8>, Option<u8>) = (0, None, None);
-    while frames.len() < 1024 && hops < 64 {
-        if r < 0 || r as usize >= l.len() {
-            break;
-        }
-        let (v, n) = (l[r as usize], r_tbl[r as usize]);
-        if v == 0xff {
-            hops += 1;
-            if n == 0 {
-                rep = Some(HOLD_LAST);
-                break;
-            }
-            let d = n as i64 - 1;
-            if d == r {
-                rep = Some(HOLD_LAST);
-                break;
-            }
-            if let Some(&i) = row_start.get(&d) {
-                rep = Some(i as i64);
-                break;
-            }
-            r = d;
-            continue;
-        }
-        if let Some(&i) = row_start.get(&r) {
-            rep = Some(i as i64);
-            break;
-        }
-        row_start.insert(r, frames.len());
-        if v >= 0x80 {
-            ctl = Some((n & 0xf0) | ((v & 0x70) >> 4)); // (resonance << 4) | passband
-            d417 = Some(n);
-            r += 1;
-            if r >= 0 && (r as usize) < l.len() && l[r as usize] == 0x00 {
-                // a set-cutoff row runs on the same frame
-                row_start.insert(r, frames.len());
-                cur = r_tbl[r as usize];
-                r += 1;
-            }
-            frames.push((cur, ctl));
-            continue;
-        }
-        if v == 0x00 {
-            cur = n;
-            frames.push((cur, ctl));
-        } else {
-            let step = if n >= 0x80 { n as i32 - 0x100 } else { n as i32 };
-            for _ in 0..v {
-                cur = ((cur as i32 + step) & 0xff) as u8;
-                frames.push((cur, ctl));
-            }
-        }
-        r += 1;
-    }
-    if frames.is_empty() {
-        frames.push((0, None));
-    }
-    let rep = match rep {
-        Some(i) if i != HOLD_LAST => i as usize,
-        _ => frames.len() - 1,
-    };
-    (frames, rep, d417)
-}
-
-/// The same FTBL walk kept as the polyline GT already stores.
-///
-/// The cutoff accumulator is filt_val:filt_lo, so one GT cutoff step is 256 of it and a GT ramp
-/// row is one of our Ramp rows. Deltas are emitted congruent mod 65536 rather than clamped: the
-/// accumulator wraps there and only its high byte is read, so -256 and +65280 are the same step.
+/// The cutoff accumulator is filt_val:filt_lo, so one GT cutoff step is 256 of it and a GT ramp row is one of our Ramp
+/// rows. GT's set row is absolute and so is the lane's Set (12-bit, the pulse convention); the packer lands it on the
+/// seize frame under the origin's `none` seed.
 ///
 /// Returns (rows, repeat row, ctl per row, d417, routing per row).
 pub fn extract_filt_curve(
-    l: &[u8], r_tbl: &[u8], fptr: u8, goc_filt_stop: bool,
+    l: &[u8], r_tbl: &[u8], fptr: u8,
 ) -> (Vec<CurveRow>, usize, Vec<Option<u8>>, Option<u8>, Vec<u8>) {
-    let mut rows: Vec<CurveRow> = Vec::new();
-    let mut ctls: Vec<Option<u8>> = Vec::new();
-    let mut routs: Vec<u8> = Vec::new();
-    let mut row_start: std::collections::HashMap<i64, usize> = std::collections::HashMap::new();
+    // Each row with the control that stands as it runs: the lane's ctl, resonance << 4 | passband, and $d417.
+    let mut rows: Vec<(CurveRow, Option<(u8, u8)>)> = Vec::new();
+    // By row and by the control a program comes to it with: a later lap can have another, which a row that sets
+    // one has no use for.
+    let mut seen: std::collections::HashMap<(usize, Option<(u8, u8)>), usize> = Default::default();
+    let mut stand: Option<(u8, u8)> = None;
     let mut rep: Option<usize> = None;
-    let (mut hops, mut r) = (0, fptr as i64 - 1);
-    let (mut cur, mut ctl, mut d417): (u8, Option<u8>, Option<u8>) = (0, None, None);
-    macro_rules! emit {
-        ($d:expr, $n:expr) => {{
-            let d = ($d + 0x8000).rem_euclid(0x10000) - 0x8000; // signed 16, congruent mod the accumulator
-            let mut n: u32 = $n;
-            while n > 0 {
-                let take = n.min(0x7e);
-                rows.push(CurveRow::Ramp { d, n: take });
-                ctls.push(ctl);
-                routs.push(d417.unwrap_or(0) & 0x0f);
-                n -= take;
-            }
-        }};
-    }
-    while rows.len() < 120 && hops < 64 {
-        if r < 0 || r as usize >= l.len() {
-            break;
-        }
-        let (v, n) = (l[r as usize], r_tbl[r as usize]);
-        if v == 0xff {
-            hops += 1;
-            if n == 0 {
-                break; // stop: park on the hold row appended below
-            }
-            let d = n as i64 - 1;
-            if d == r {
-                break; // a self-jump is GT's park, same as $ff 00
-            }
-            if let Some(&i) = row_start.get(&d) {
-                rep = Some(i);
-                break;
-            }
-            r = d;
-            continue;
-        }
-        if let Some(&i) = row_start.get(&r) {
+    let mut r = (fptr as usize).wrapping_sub(1);
+    while let Some((at, v, n)) = runs(l, r_tbl, r) {
+        let now = (at, stand.filter(|_| v < 0x80));
+        if let Some(&i) = seen.get(&now) {
             rep = Some(i);
             break;
         }
-        row_start.insert(r, rows.len());
+        seen.insert(now, rows.len());
+        r = at + 1;
+        let mut set = (v == 0).then_some(n);
         if v >= 0x80 {
-            ctl = Some((n & 0xf0) | ((v & 0x70) >> 4));
-            d417 = Some(n);
-            r += 1;
-            if r >= 0 && (r as usize) < l.len() && l[r as usize] == 0x00 {
-                // GT's set row is absolute and so is the lane's Set (12-bit, the pulse
-                // convention); the packer lands it on the seize frame under the origin's `none`
-                // seed. A one-frame ramp in its place would be relative to the cutoff this walk
-                // assumes, which the SID need not hold.
-                row_start.insert(r, rows.len());
-                cur = r_tbl[r as usize];
+            stand = Some(((n & 0xf0) | ((v & 0x70) >> 4), n));
+            if r < 255 && l.get(r).map_or(true, |&v| v == 0) {
+                seen.insert((r, stand), rows.len());
+                set = Some(r_tbl.get(r).copied().unwrap_or(0));
                 r += 1;
-                rows.push(CurveRow::Set((cur as u16) << 4));
-                ctls.push(ctl);
-                routs.push(d417.unwrap_or(0) & 0x0f);
-            } else {
-                emit!(0i32, 1u32);
             }
-            continue;
         }
-        if v == 0x00 {
-            rows.push(CurveRow::Set((n as u16) << 4));
-            ctls.push(ctl);
-            routs.push(d417.unwrap_or(0) & 0x0f);
-            cur = n;
-        } else {
-            let step = if n >= 0x80 { n as i32 - 0x100 } else { n as i32 };
-            emit!(step * 256, v as u32);
-            cur = ((cur as i32 + step * v as i32) & 0xff) as u8;
-        }
-        r += 1;
+        rows.push((match set {
+            Some(c) => CurveRow::Set((c as u16) << 4),
+            None if v >= 0x80 => CurveRow::Ramp { d: 0, n: 1 },
+            None => CurveRow::Ramp { d: (n as i8) as i32 * 256, n: v as u32 },
+        }, stand));
     }
-    let rep = match rep {
-        Some(i) => i,
-        None => {
-            // GT's stop holds the cutoff where it left it. Looping the last row instead would keep
-            // ramping for ever, so the park is its own d:0 row.
-            if !(goc_filt_stop && matches!(rows.last(), Some(CurveRow::Set(_)))) {
-                rows.push(CurveRow::Ramp { d: 0, n: 1 });
-                ctls.push(ctl);
-                routs.push(d417.unwrap_or(0) & 0x0f);
-            }
-            rows.len() - 1
+    let rep = rep.unwrap_or_else(|| {
+        // A stop holds the cutoff where it is. The program is parked on the last row that does anything, a cutoff it
+        // sets, or after a ramp, which would go on for ever, on a row that does not move.
+        let idle = |a: &(CurveRow, Option<(u8, u8)>), b: &(CurveRow, Option<(u8, u8)>)| a.1 == b.1 && match (&a.0, &b.0) {
+            (_, CurveRow::Ramp { d: 0, .. }) => true,
+            (CurveRow::Set(x), CurveRow::Set(y)) => x == y,
+            _ => false,
+        };
+        while rows.len() > 1 && idle(&rows[rows.len() - 2], &rows[rows.len() - 1]) {
+            rows.pop();
         }
-    };
+        if !matches!(rows.last(), Some((CurveRow::Set(_) | CurveRow::Ramp { d: 0, .. }, _))) {
+            rows.push((CurveRow::Ramp { d: 0, n: 1 }, stand));
+        }
+        rows.len() - 1
+    });
+    // rows ahead of the first control have that one: a row of a curve has one, or none has
+    let first = rows.iter().find_map(|x| x.1);
+    let ctls = rows.iter().map(|x| x.1.or(first).map(|c| c.0)).collect();
     // The routing nibble per row where the program changes it; a lane's single `routing` is the
     // last set row's, so with that alone every earlier row would lose a voice.
-    let uniq: std::collections::BTreeSet<u8> = routs.iter().copied().collect();
-    let routs = if uniq.len() > 1 { routs } else { Vec::new() };
-    let _ = cur;
-    (rows.clone(), rep.min(rows.len().saturating_sub(1)), ctls, d417, routs)
+    let routs: Vec<u8> = rows.iter().map(|x| x.1.or(first).map_or(0, |c| c.1 & 0x0f)).collect();
+    let routs = if routs.iter().any(|&x| x != routs[0]) { routs } else { Vec::new() };
+    (rows.into_iter().map(|x| x.0).collect(), rep, ctls, stand.map(|c| c.1), routs)
 }
 
 /// Every walker over every table index, as one dump.
@@ -853,18 +626,14 @@ pub fn extract_filt_curve(
 pub struct WalkDump {
     /// keyed "<wptr>.<firstwave>", the four firstwave branches plus a plain waveform
     pub wave: BTreeMap<String, (Vec<WaveFrame>, usize)>,
-    pub pulse: Vec<(Vec<u8>, usize)>,
     pub pulse_curve: Vec<(Vec<CurveRow>, usize)>,
-    pub filt: Vec<(Vec<(u8, Option<u8>)>, usize, Option<u8>)>,
     pub filt_curve: Vec<(Vec<CurveRow>, usize, Vec<Option<u8>>, Option<u8>, Vec<u8>)>,
 }
 
 /// The firstwave values that separate `extract_wave_program`'s four branches.
 pub const FIRSTWAVE_PROBES: [u8; 5] = [0x00, 0x09, 0x41, 0xfe, 0xff];
 
-pub fn walk_all(raw: &[u8], subtune: usize, mult: Option<u32>, goc_filt_stop: bool)
-    -> Result<WalkDump, String>
-{
+pub fn walk_all(raw: &[u8], subtune: usize, mult: Option<u32>) -> Result<WalkDump, String> {
     let c = parse(raw, subtune, mult)?;
     let (lw, rw) = (&c.ltable[WTBL], &c.rtable[WTBL]);
     let (lp, rp) = (&c.ltable[PTBL], &c.rtable[PTBL]);
@@ -878,263 +647,13 @@ pub fn walk_all(raw: &[u8], subtune: usize, mult: Option<u32>, goc_filt_stop: bo
     }
     Ok(WalkDump {
         wave,
-        pulse: (1..=lp.len().min(255)).map(|i| extract_pulse_program(lp, rp, i as u8)).collect(),
         pulse_curve: (1..=lp.len().min(255)).map(|i| extract_pulse_curve(lp, rp, i as u8)).collect(),
-        filt: (1..=lf.len().min(255)).map(|i| extract_filt_program(lf, rf, i as u8)).collect(),
-        filt_curve: (1..=lf.len().min(255))
-            .map(|i| extract_filt_curve(lf, rf, i as u8, goc_filt_stop)).collect(),
+        filt_curve: (1..=lf.len().min(255)).map(|i| extract_filt_curve(lf, rf, i as u8)).collect(),
     })
 }
 
-// ==== the decision layer ====
-//
-// A lane carries one rate for its whole program, so a frame-by-frame unroll of every pulse or
-// filter program has to fit one 256-row flat table between them. When it does not, the frame
-// sequence is sampled every N frames and the lane's speed byte replays it at that rate -- per
-// program, not one step for the song, because decimating a hold is exact while decimating a
-// 4-frame PWM sweep throws half its steps away.
-//
-// `dwell_steps` is a greedy optimiser scoring error-per-row-bought, and a different tie-break
-// moves a whole song's lane data.
-
-/// Shorten a per-frame program without changing what it emits: the loop section is replaced by
-/// its minimal whole period, a lane that never moves becomes one row, and a one-shot tail already
-/// holding the loop's value is dropped (only valid when the loop is a single value -- with a
-/// longer loop, dropping a prefix row shifts the loop's phase).
-/// A compressed program as `compress` gives it -- (rows, loop row) -- which is what identifies it.
-type WaveKey = (Vec<(u8, u8)>, usize);
-
-pub fn compress<T: PartialEq + Clone>(seq: &[T], rep: usize) -> (Vec<T>, usize) {
-    if seq.is_empty() {
-        return (Vec::new(), rep);
-    }
-    let rep = rep.min(seq.len());
-    let tail = &seq[rep..];
-    let m = tail.len();
-    let mut lp = tail.to_vec();
-    for p in 1..=m {
-        if m % p == 0 && (0..m).all(|i| tail[i] == tail[i % p]) {
-            lp = tail[..p].to_vec();
-            break;
-        }
-    }
-    let mut out: Vec<T> = seq[..rep].to_vec();
-    out.extend(lp.iter().cloned());
-    if out.is_empty() {
-        return (out, rep);
-    }
-    if out.iter().all(|x| *x == out[0]) {
-        return (vec![out[0].clone()], 0);
-    }
-    if lp.len() == 1 {
-        let mut pre: Vec<T> = seq[..rep].to_vec();
-        while pre.last().map_or(false, |x| *x == lp[0]) {
-            pre.pop();
-        }
-        let r = pre.len();
-        pre.extend(lp.iter().cloned());
-        return (pre, r);
-    }
-    (out, rep)
-}
-
-/// Whatever the lane would do at or after frame `cap` is unobservable, so `rep` just clamps.
-fn clip_reach<T: Clone>(frames: &[T], rep: usize, cap: Option<u64>) -> (Vec<T>, usize) {
-    match cap {
-        Some(c) if (c as usize) < frames.len() => {
-            let n = (c as usize).max(1);
-            (frames[..n].to_vec(), rep.min(n - 1))
-        }
-        _ => (frames.to_vec(), rep),
-    }
-}
-
-fn sample<T: Clone>(frames: &[T], rep: usize, step: usize) -> (Vec<T>, usize) {
-    let out: Vec<T> = frames.iter().step_by(step).cloned().collect();
-    let r = (rep / step).min(out.len().saturating_sub(1));
-    (out, r)
-}
-
-/// Frames whose value the sampled lane gets wrong, replaying it at `step` frames per row. 0 for
-/// a program that only holds; large for one that moves every frame.
-fn sample_error<T: PartialEq + Clone>(frames: &[T], rep: usize, step: usize) -> usize {
-    if step == 1 {
-        return 0;
-    }
-    let (vals, r2) = sample(frames, rep, step);
-    let (vals, r2) = compress(&vals, r2);
-    if vals.is_empty() {
-        return frames.len();
-    }
-    let mut bad = 0;
-    for (f, want) in frames.iter().enumerate() {
-        let mut k = f / step;
-        if k >= vals.len() {
-            // past the one-shot part: the lane is looping
-            let span = vals.len() - r2;
-            k = if span > 0 { r2 + (k - r2) % span } else { vals.len() - 1 };
-        }
-        if vals[k] != *want {
-            bad += 1;
-        }
-    }
-    bad
-}
-
-/// Start everything exact, then raise the step of whichever program buys the most rows for the
-/// least error until the whole set fits. `soft` returns None instead of failing when even the
-/// coarsest sampling is over, so a caller can drop the curve mix and re-run with the whole table.
-fn dwell_steps<T: PartialEq + Clone>(
-    progs: &[(u8, Vec<T>, usize)], budget: i64, soft: bool,
-) -> Result<Option<BTreeMap<u8, usize>>, String> {
-    if progs.is_empty() {
-        return Ok(Some(BTreeMap::new()));
-    }
-    // opt[i][st-1] = (rows at that step, frames wrong at that step)
-    let opt: Vec<Vec<(usize, usize)>> = progs
-        .iter()
-        .map(|(_, f, rep)| {
-            (1..=16)
-                .map(|st| {
-                    let (v, r) = sample(f, *rep, st);
-                    (compress(&v, r).0.len(), sample_error(f, *rep, st))
-                })
-                .collect()
-        })
-        .collect();
-    let mut step: Vec<usize> = vec![1; progs.len()];
-    let total = |step: &[usize]| -> i64 {
-        (0..progs.len()).map(|i| opt[i][step[i] - 1].0 as i64).sum()
-    };
-    while total(&step) > budget {
-        let mut best: Option<(f64, usize)> = None;
-        for i in 0..progs.len() {
-            if step[i] >= 16 {
-                continue;
-            }
-            let (rows0, err0) = opt[i][step[i] - 1];
-            let (rows1, err1) = opt[i][step[i]];
-            if rows1 >= rows0 {
-                continue;
-            }
-            let saved = (rows0 - rows1) as f64;
-            let score = (err1 as f64 - err0 as f64) / saved; // error paid per row bought
-            if best.map_or(true, |(b, _)| score < b) {
-                best = Some((score, i));
-            }
-        }
-        match best {
-            Some((_, i)) => step[i] += 1,
-            None => break, // nothing left to coarsen
-        }
-    }
-    if total(&step) > budget {
-        if soft {
-            return Ok(None);
-        }
-        return Err(format!("flat table overflow: {} rows at the coarsest sampling, budget {budget}",
-                           total(&step)));
-    }
-    Ok(Some(progs.iter().zip(step).map(|((i, _, _), s)| (*i, s)).collect()))
-}
-
-/// What `extract_filt_curve` plays, frame by frame: the accumulator's high byte, entering at 0.
-fn curve_frames(rows: &[CurveRow], rep: usize, want: usize) -> Vec<u8> {
-    let mut out = Vec::new();
-    let (mut acc, mut i, mut left) = (0u32, 0usize, 0u32);
-    while out.len() < want {
-        if i >= rows.len() {
-            i = rep;
-        }
-        if i >= rows.len() {
-            break;
-        }
-        match rows[i] {
-            CurveRow::Set(v) => {
-                acc = ((v as u32) << 4) & 0xff00;
-                out.push((acc >> 8) as u8);
-                i += 1;
-                if i >= rows.len() {
-                    i = rep;
-                }
-            }
-            CurveRow::Ramp { d, n } => {
-                if left == 0 {
-                    left = n;
-                }
-                acc = ((acc as i64 + d as i64) & 0xffff) as u32;
-                out.push((acc >> 8) as u8);
-                left -= 1;
-                if left == 0 {
-                    i += 1;
-                    if i >= rows.len() {
-                        i = rep;
-                    }
-                }
-            }
-        }
-    }
-    out
-}
-
-/// GT's own FTBL replay, absolute and following its jumps for real. A second parse on purpose:
-/// it checks `extract_filt_curve`, and a check sharing that walk could not disagree with it
-/// about the one thing at issue -- what the cutoff is when a jump re-enters a set row.
-fn gt_filt_frames(l: &[u8], r_tbl: &[u8], fptr: u8, want: usize) -> Vec<u8> {
-    let mut out: Vec<u8> = Vec::new();
-    let (mut r, mut cur, mut hops) = (fptr as i64 - 1, 0u8, 0);
-    while out.len() < want && hops < 4096 {
-        if r < 0 || r as usize >= l.len() {
-            break;
-        }
-        let (v, n) = (l[r as usize], r_tbl[r as usize]);
-        if v == 0xff {
-            hops += 1;
-            if n == 0 || n as i64 - 1 == r {
-                break;
-            }
-            r = n as i64 - 1;
-            continue;
-        }
-        hops += 1;
-        if v >= 0x80 {
-            r += 1;
-            if r >= 0 && (r as usize) < l.len() && l[r as usize] == 0x00 {
-                cur = r_tbl[r as usize];
-                r += 1;
-            }
-            out.push(cur);
-            continue;
-        }
-        if v == 0x00 {
-            cur = n;
-            out.push(cur);
-            r += 1;
-            continue;
-        }
-        let step = if n >= 0x80 { n as i32 - 0x100 } else { n as i32 };
-        for _ in 0..v {
-            cur = ((cur as i32 + step) & 0xff) as u8;
-            out.push(cur);
-            if out.len() >= want {
-                break;
-            }
-        }
-        r += 1;
-    }
-    while out.len() < want && !out.is_empty() {
-        let last = *out.last().unwrap();
-        out.push(last); // GT's stop holds
-    }
-    out
-}
-
-/// Does the curve translation play what GT's own walk of the table does, frame by frame and well
-/// past the loop? A program that does not is imported as a table instead (`decide`).
-fn filt_curve_faithful(l: &[u8], r_tbl: &[u8], fptr: u8, goc_filt_stop: bool, frames: usize) -> bool {
-    let (rows, rep, _, _, _) = extract_filt_curve(l, r_tbl, fptr, goc_filt_stop);
-    curve_frames(&rows, rep, frames) == gt_filt_frames(l, r_tbl, fptr, frames)
-}
+/// A program as `folded` gives it -- (steps, the step its loop comes back to, Speed) -- which is what identifies it.
+type WaveKey = (Vec<(u8, u8)>, usize, u8);
 
 impl Container {
     /// A pattern's playable rows, endmark excluded (gplay.c:1183 stops at $ff).
@@ -1150,267 +669,6 @@ impl Container {
         out
     }
 
-    /// Ticks are not all the same length, so a gap has to be measured in frames along the real
-    /// timeline. Tempo is global -- an FXY on any voice retimes all of them -- so the map is
-    /// built once over all three, with the events collected first and applied in tick order.
-    fn tick_len_map(&self) -> Vec<u32> {
-        let mut span = 1usize;
-        for v in 0..3 {
-            span = span.max(self.placements[v].iter().map(|&(_, p)| self.pattern_rows(p).len()).sum());
-        }
-        let n_sw = self.song_swing >> 12;
-        let swing_max = if n_sw != 0 {
-            (0..n_sw).map(|i| (self.song_swing >> (3 * i)) & 7).max().unwrap_or(0)
-        } else {
-            0
-        };
-        let base = self.song_speed + swing_max; // conservative: the longest tick of the swing set
-        let mut ev: Vec<(usize, u32)> = Vec::new();
-        for v in 0..3 {
-            let mut tick = 0usize;
-            for &(_, pat) in &self.placements[v] {
-                for row in self.pattern_rows(pat) {
-                    let (c, dat) = (row[2], row[3]);
-                    if c == C_TEMPO && (3..0x80).contains(&dat) {
-                        ev.push((tick, dat as u32 + swing_max));
-                    } else if c == C_FUNKTEMPO {
-                        if let Some(pr) = self.stbl_pair(dat) {
-                            ev.push((tick, frames(pr.0).max(frames(pr.1))));
-                        }
-                    }
-                    tick += 1;
-                }
-            }
-        }
-        ev.sort();
-        let mut lens = vec![base; span + 1];
-        let (mut cur, mut i) = (base, 0usize);
-        for t in 0..lens.len() {
-            while i < ev.len() && ev[i].0 <= t {
-                cur = ev[i].1;
-                i += 1;
-            }
-            lens[t] = cur;
-        }
-        lens
-    }
-
-    fn stbl_pair(&self, idx: u8) -> Option<(u8, u8)> {
-        if idx == 0 || (idx as usize - 1) >= self.ltable[STBL].len() {
-            None
-        } else {
-            Some((self.ltable[STBL][idx as usize - 1], self.rtable[STBL][idx as usize - 1]))
-        }
-    }
-
-    /// Frames between two ticks, plus one tick of margin (the HR window fetches early).
-    fn gap_frames(&self, tick_len: &[u32], t0: usize, t1: usize) -> u64 {
-        let n = tick_len.len();
-        (t0..=t1).map(|t| tick_len[t.min(n - 1)] as u64).sum()
-    }
-
-    /// {program: max frames it can run}. Only a plain note restarts a lane -- a tie or a glide
-    /// (GT spells a tie as `3 00`) does not, so counting every note would under-measure the gaps
-    /// and truncate live program.
-    ///
-    /// Per program, not per (instrument, program): capping each instrument by its own reach gives
-    /// shorter lanes but makes two instruments' copies of one program differ, so they stop
-    /// deduping in the flat table and it overflows.
-    fn reach_caps(&self, tick_len: &[u32], filter: bool) -> BTreeMap<u8, Option<u64>> {
-        let mut caps: BTreeMap<u8, Option<u64>> = BTreeMap::new();
-        for v in 0..3 {
-            let mut ev: Vec<(usize, u8)> = Vec::new();
-            let (mut tick, mut live) = (0usize, 1u8);
-            for &(_, pat) in &self.placements[v] {
-                for row in self.pattern_rows(pat) {
-                    let (note, ins, c, dat) = (row[0], row[1], row[2], row[3]);
-                    if ins != 0 {
-                        live = ins;
-                    }
-                    if (0x60..=0xbc).contains(&note) && c != C_TONEPORTA {
-                        let want = if filter { 10 } else { 9 }; // C_FILTPTR / C_PULSEPTR
-                        let pr = if c == want {
-                            dat
-                        } else if (live as usize) < self.instr.len() {
-                            if filter { self.instr[live as usize].ftbl } else { self.instr[live as usize].ptbl }
-                        } else {
-                            0
-                        };
-                        ev.push((tick, pr));
-                    }
-                    tick += 1;
-                }
-            }
-            if ev.is_empty() {
-                continue;
-            }
-            let loop_tick: usize = self.placements[v][..self.loop_clip.min(self.placements[v].len())]
-                .iter().map(|&(_, p)| self.pattern_rows(p).len()).sum();
-            let after: Vec<usize> = ev.iter().map(|&(t, _)| t).filter(|&t| t >= loop_tick).collect();
-            for k in 0..ev.len() {
-                let (t, pr) = ev[k];
-                // the arrangement loops, so the last run continues past the wrap to the first
-                // restart at or after the loop point -- and for ever when there is none
-                let nxt = if k + 1 < ev.len() {
-                    ev[k + 1].0
-                } else if let Some(&a) = after.first() {
-                    tick + a - loop_tick
-                } else {
-                    if pr != 0 {
-                        caps.insert(pr, None); // inf
-                    }
-                    continue;
-                };
-                if pr != 0 {
-                    let g = self.gap_frames(tick_len, t, nxt);
-                    let e = caps.entry(pr).or_insert(Some(0));
-                    *e = match *e {
-                        None => None,
-                        Some(prev) => Some(prev.max(g)),
-                    };
-                }
-            }
-        }
-        caps
-    }
-
-    /// Every program index the song can reach: an instrument's own field, plus every 9XY/AXY.
-    fn reachable(&self, filter: bool) -> Vec<u8> {
-        let mut s: std::collections::BTreeSet<u8> = self.instr.iter()
-            .map(|i| if filter { i.ftbl } else { i.ptbl })
-            .filter(|&x| x != 0).collect();
-        let want = if filter { 10u8 } else { 9u8 };
-        for &p in &self.used_patt {
-            for row in self.pattern_rows(p) {
-                if row[2] == want && row[3] != 0 {
-                    s.insert(row[3]);
-                }
-            }
-        }
-        s.into_iter().collect()
-    }
-}
-
-/// The decision layer's output.
-#[derive(serde::Serialize, serde::Deserialize, PartialEq, Debug)]
-pub struct DecideDump {
-    pub tick_len: Vec<u32>,
-    /// `null` is "nothing restarts it": the program can run for ever
-    pub pulse_caps: BTreeMap<String, Option<u64>>,
-    pub filt_caps: BTreeMap<String, Option<u64>>,
-    pub pulse_reach: Vec<u8>,
-    pub filt_reach: Vec<u8>,
-    pub curve_bytes: usize,
-    pub pulse_curves: bool,
-    pub pulse_steps: BTreeMap<String, usize>,
-    pub fcurve_cost: BTreeMap<String, usize>,
-    pub ftable_cost: BTreeMap<String, usize>,
-    pub fcurve_ok: Vec<u8>,
-    pub filt_tab: Vec<u8>,
-    pub fcurve_bytes: usize,
-    pub filt_curve_set: Vec<u8>,
-    pub filt_steps: BTreeMap<String, usize>,
-}
-
-fn key_map<V: Clone>(m: &BTreeMap<u8, V>) -> BTreeMap<String, V> {
-    m.iter().map(|(k, v)| (k.to_string(), v.clone())).collect()
-}
-
-pub fn decide(raw: &[u8], subtune: usize, mult: Option<u32>, goc_filt_stop: bool)
-    -> Result<DecideDump, String>
-{
-    let c = parse(raw, subtune, mult)?;
-    let (lp, rp) = (c.ltable[PTBL].clone(), c.rtable[PTBL].clone());
-    let (lf, rf) = (c.ltable[FTBL].clone(), c.rtable[FTBL].clone());
-    let tick_len = c.tick_len_map();
-    let pulse_caps = c.reach_caps(&tick_len, false);
-    let filt_caps = c.reach_caps(&tick_len, true);
-    let pulse_reach = c.reachable(false);
-    let filt_reach = c.reachable(true);
-
-    // Curves keep a pulse program whole, but all of them still share the one 256-row flat table.
-    // Curves when they fit, the unrolled path (which decimates until it does) when they do not.
-    let mut curve_bytes = 0usize;
-    for &p in &pulse_reach {
-        let (rows, _) = extract_pulse_curve(&lp, &rp, p);
-        curve_bytes += rows.iter().map(|r| match r { CurveRow::Set(_) => 2, _ => 3 }).sum::<usize>() + 2;
-    }
-    let pulse_curves = curve_bytes <= 253;
-    let pulse_steps = if pulse_curves {
-        BTreeMap::new()
-    } else {
-        let progs: Vec<(u8, Vec<u8>, usize)> = pulse_reach.iter().map(|&i| {
-            let (f, rep) = extract_pulse_program(&lp, &rp, i);
-            let (f, rep) = clip_reach(&f, rep, pulse_caps.get(&i).copied().flatten());
-            (i, f, rep)
-        }).collect();
-        dwell_steps(&progs, 253 - 2 * pulse_reach.len() as i64, false)?.unwrap()
-    };
-
-    // ...and the same question for the cutoff, per program: the lane kind is an instrument flag
-    // bit, so one song may carry both. A program whose curve does not play what GT's walk does
-    // (`filt_curve_faithful`) stays a table.
-    let filt_extract = |i: u8| -> (Vec<(u8, Option<u8>)>, usize) {
-        let (f, rep, _) = extract_filt_program(&lf, &rf, i);
-        (f, rep)
-    };
-    let fcurve_cost: BTreeMap<u8, usize> = filt_reach.iter()
-        .map(|&f| (f, 3 * extract_filt_curve(&lf, &rf, f, goc_filt_stop).0.len() + 2)).collect();
-    let ftable_cost: BTreeMap<u8, usize> = filt_reach.iter().map(|&f| {
-        let (fr, rep) = filt_extract(f);
-        let (fr, rep) = clip_reach(&fr, rep, filt_caps.get(&f).copied().flatten());
-        (f, compress(&fr, rep).0.len() + 2)
-    }).collect();
-    // Curves first, then give back the ones that are a loss as curves until the pair fits.
-    // Biggest loss first, not biggest program.
-    let mut fcurve_ok: Vec<u8> = filt_reach.iter().copied()
-        .filter(|&f| filt_curve_faithful(&lf, &rf, f, goc_filt_stop, 1200)).collect();
-    let mut filt_tab: Vec<u8> = filt_reach.iter().copied().filter(|f| !fcurve_ok.contains(f)).collect();
-    let mut order: Vec<u8> = fcurve_ok.clone();
-    order.sort_by_key(|f| ftable_cost[f] as i64 - fcurve_cost[f] as i64);
-    for f in order {
-        let cost: usize = fcurve_ok.iter().map(|x| fcurve_cost[x]).sum::<usize>()
-            + filt_tab.iter().map(|x| ftable_cost[x]).sum::<usize>();
-        if cost <= 253 {
-            break;
-        }
-        fcurve_ok.retain(|&x| x != f);
-        filt_tab.push(f);
-    }
-    let fcurve_bytes: usize = fcurve_ok.iter().map(|x| fcurve_cost[x]).sum();
-    let tab_progs = |ids: &[u8]| -> Vec<(u8, Vec<(u8, Option<u8>)>, usize)> {
-        ids.iter().map(|&i| {
-            let (f, rep) = filt_extract(i);
-            let (f, rep) = clip_reach(&f, rep, filt_caps.get(&i).copied().flatten());
-            (i, f, rep)
-        }).collect()
-    };
-    let mut filt_steps = if !fcurve_ok.is_empty() && fcurve_bytes <= 253 {
-        dwell_steps(&tab_progs(&filt_tab),
-                    253 - 2 * filt_tab.len() as i64 - fcurve_bytes as i64, true)?
-    } else {
-        None
-    };
-    let filt_curve_set: Vec<u8> = if filt_steps.is_some() { fcurve_ok.clone() } else { Vec::new() };
-    if filt_steps.is_none() {
-        filt_steps = dwell_steps(&tab_progs(&filt_reach), 253 - 2 * filt_reach.len() as i64, false)?;
-    }
-    let mut fok = fcurve_ok.clone();
-    fok.sort_unstable();
-    let mut ftab = filt_tab.clone();
-    ftab.sort_unstable();
-    let mut fset = filt_curve_set;
-    fset.sort_unstable();
-    Ok(DecideDump {
-        tick_len,
-        pulse_caps: key_map(&pulse_caps), filt_caps: key_map(&filt_caps),
-        pulse_reach, filt_reach, curve_bytes, pulse_curves,
-        pulse_steps: key_map(&pulse_steps),
-        fcurve_cost: key_map(&fcurve_cost), ftable_cost: key_map(&ftable_cost),
-        fcurve_ok: fok, filt_tab: ftab, fcurve_bytes,
-        filt_curve_set: fset,
-        filt_steps: key_map(&filt_steps.unwrap_or_default()),
-    })
 }
 
 // ==== the lowering ====
@@ -1425,8 +683,6 @@ pub fn decide(raw: &[u8], subtune: usize, mult: Option<u32>, goc_filt_stop: bool
 
 use serde_json::{json, Value};
 
-/// The importer's own staging tables; the packer builds the song's, whose 255-row caps are real.
-const STAGE: usize = 4096;
 const NUM_INSTRUMENTS: usize = 64;
 
 const CMD_TEMPO: u8 = crate::cmds::TEMPO;
@@ -1453,36 +709,24 @@ const C_MASTERVOL: u8 = 13;
 
 const AUTO_TICK_MAX: usize = 0xffff;
 
-#[derive(PartialEq, Eq, PartialOrd, Ord, Hash, Clone, Copy, Debug)]
-enum Tbl { Arp, Wave, Pulse, Filt }
-
-#[derive(PartialEq, Eq, Hash, Clone, Debug)]
-enum LKey {
-    Flat(Tbl, Vec<(u8, u8)>, usize, u8),
-    /// a curve names its rows, and for the filter its ctls and routing, which are part of its
-    /// identity: two filter programs can be the same steps routed to three voices and to one
-    Curve(bool, String, usize, Vec<u8>, Vec<u8>, u8),
-}
+/// What makes a curve lane the same as another: for a filter or a pulse, its rows and the one it loops to, and for
+/// the filter its ctls and routing: two filter programs can be the same steps routed to three voices and to one.
+type CurveKey = (bool, String, usize, Vec<u8>, Vec<u8>, u8);
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 struct VKey { si: u8, vib: (u8, u8), wptr: u8, pptr: u8, fptr: u8 }
 
-/// A placed pool lane: which flat table (or curve) and the window into it.
+/// A lane of the song's pool: a program's steps, each a value and the pitch lane's `fixed` byte, or a curve's rows.
 #[derive(Clone, Debug)]
 enum Placed {
-    Flat { tbl: Tbl, start: usize, end: usize, repeat: usize, speed: u8 },
+    Flat { steps: Vec<(u8, u8)>, rep: usize, speed: u8 },
     Curve { rows: Vec<CurveRow>, rep: usize, ctls: Vec<u8>, routes: Vec<u8> },
 }
 
 struct Low {
     c: Container,
-    d: DecideDump,
-    goc_filt_stop: bool,
-    arp_t: Vec<u8>, wave_t: Vec<u8>, pulse_t: Vec<u8>, filt_t: Vec<u8>,
-    fixed_t: Vec<u8>, fctl_t: Vec<u8>,
-    cur: BTreeMap<Tbl, usize>,
     lanes: Vec<Placed>,
-    placed: std::collections::HashMap<LKey, usize>,
+    placed: std::collections::HashMap<CurveKey, usize>,
     lane_routing: BTreeMap<usize, u8>,
     dummy: usize,
     wave_prog: std::collections::HashMap<(u8, u8), (Vec<WaveFrame>, usize)>,
@@ -1529,52 +773,26 @@ const N_RESTART: &str = "The voices' orderlists do not all restart at one place 
 const N_CAP: &str = "8XY/9XY/AXY past SIDbase's 64 instruments: those notes play their instrument's own tables";
 const N_LEGATO0: &str = "instruments with 1stFrame Wave $00, keeping the waveform and the gate: SIDbase has no form \
                          for it, so the waveform program's first row stands in";
-const N_PULSE_COARSE: &str = "pulse programs sampled coarser to fit SIDbase's pulse table: some of their frames are \
-                              approximated";
-const N_FILT_COARSE: &str = "filter programs sampled coarser to fit SIDbase's filter table: some of their frames are \
-                             approximated";
 
 impl Low {
+    /// A lane of its own in the pool. Curves are shared where they are the same (`curve`), and a waveform and its
+    /// pitch between the instruments on one wave program (`build_wave`).
     fn lane(&mut self, p: Placed) -> usize {
-        self.lanes.push(p); // the pool is per-instrument; identical content shares flat rows only
+        self.lanes.push(p);
         self.lanes.len() - 1
     }
 
-    /// Stage a compressed program in its flat table and return a lane index. Identical content is
-    /// stored once (mirroring the packer's dedup of exact runs), but every caller gets its own
-    /// pool entry: the editor cannot yet show a lane shared between instruments, and two
-    /// instruments pointing at one Lane reads as a lane that moves when you are not playing it.
-    fn place(&mut self, tbl: Tbl, seq: &[(u8, u8)], rep: usize, speed: u8) -> Result<usize, String> {
-        let key = LKey::Flat(tbl, seq.to_vec(), rep, speed);
+    fn curve(&mut self, key: CurveKey, p: Placed) -> usize {
         if let Some(&li) = self.placed.get(&key) {
-            let p = self.lanes[li].clone();
-            return Ok(self.lane(p));
+            return li;
         }
-        let rs = self.cur[&tbl];
-        let n = seq.len();
-        let end = rs + n;
-        if end + 1 > STAGE {
-            return Err(format!("flat table overflow: a {n}-row program does not fit, only {} rows left",
-                               STAGE - 1 - rs));
-        }
-        for (k, &(v, par)) in seq.iter().enumerate() {
-            match tbl {
-                Tbl::Arp => { self.arp_t[rs + k] = v; self.fixed_t[rs + k] = par; }
-                Tbl::Wave => self.wave_t[rs + k] = v,
-                Tbl::Pulse => self.pulse_t[rs + k] = v,
-                Tbl::Filt => { self.filt_t[rs + k] = v; self.fctl_t[rs + k] = par; }
-            }
-        }
-        self.cur.insert(tbl, end + 1);
-        let li = self.lane(Placed::Flat { tbl, start: rs, end, repeat: rs + rep, speed });
+        let li = self.lane(p);
         self.placed.insert(key, li);
-        Ok(li)
+        li
     }
 
-    /// A WTBL index -> (waveform lane, the note column's pitch lane), each compressed and placed
-    /// on its own: a 12-row waveform program whose note column never moves costs 12 rows of
-    /// wave_table and one of arp_table.
-    fn build_wave(&mut self, wptr: u8, firstwave: u8) -> Result<(usize, usize), String> {
+    /// A WTBL index -> (waveform lane, the note column's pitch lane), each as long as it has to be.
+    fn build_wave(&mut self, wptr: u8, firstwave: u8) -> (usize, usize) {
         let ck = (wptr, firstwave);
         if !self.wave_prog.contains_key(&ck) {
             let (lw, rw) = (self.c.ltable[WTBL].clone(), self.c.rtable[WTBL].clone());
@@ -1602,12 +820,13 @@ impl Low {
             match p {
                 Some(p) => {
                     // A row with a note column is a frequency-setting row in GoatTracker whatever
-                    // its value. A fire that follows a hold is marked in `fixed` bit 1 so the
-                    // packer keeps it a row of its own even when the pitch does not change; a
-                    // fire right after another fire is not -- the phase was zeroed the frame
-                    // before, and marking every row of an arpeggio would double the merged table.
+                    // its value. A fire that follows a hold and leaves the pitch as it was is
+                    // marked in `fixed` bit 1, so the packer keeps it a row of its own. One that
+                    // changes the pitch is a row anyway, and the mark would keep it from being a
+                    // step as long as the others; and right after another fire the phase was
+                    // zeroed the frame before.
+                    pv.push((p.0, p.1 | if fired || p != cp { 0 } else { 2 }));
                     cp = p;
-                    pv.push((cp.0, cp.1 | if fired { 0 } else { 2 }));
                     fired = true;
                 }
                 None => {
@@ -1617,8 +836,8 @@ impl Low {
             }
         }
         // An arp program that never transposes and never pins an absolute note does nothing.
-        let pk = if pv.iter().all(|&p| p == (0, 0)) { None } else { Some(compress(&pv, rep)) };
-        let wave = compress(&wv, rep);
+        let pk = if pv.iter().all(|&p| p == (0, 0)) { None } else { Some(folded(&pv, rep)) };
+        let wave = folded(&wv, rep);
         // One pair of lanes per (waveform, pitch) program, shared by every instrument that plays
         // it: instruments on one GoatTracker wave program share it here as they did there. The
         // pair, not the waveform alone: a wave re-point names a waveform lane and the packer finds
@@ -1628,88 +847,38 @@ impl Low {
         // waveform over per-instrument pitch copies splits the pair again at the first edit or
         // Clone of one of them.
         if let Some(&v) = self.wave_pair.get(&(wave.clone(), pk.clone())) {
-            return Ok(v);
+            return v;
         }
+        let steps = |p: &WaveKey| Placed::Flat { steps: p.0.clone(), rep: p.1, speed: p.2 };
         let arp = match &pk {
             None => self.dummy,
-            Some((v, r)) => self.place(Tbl::Arp, v, *r, 0)?,
+            Some(p) => self.lane(steps(p)),
         };
-        let wl = self.place(Tbl::Wave, &wave.0, wave.1, 0)?;
+        let wl = self.lane(steps(&wave));
         self.wave_pair.insert((wave, pk), (wl, arp));
-        Ok((wl, arp))
+        (wl, arp)
     }
 
-    fn build_pulse(&mut self, pptr: u8) -> Result<usize, String> {
-        let (lp, rp) = (self.c.ltable[PTBL].clone(), self.c.rtable[PTBL].clone());
-        if self.d.pulse_curves {
-            let (rows, rep) = extract_pulse_curve(&lp, &rp, pptr);
-            let key = LKey::Curve(false, serde_json::to_string(&rows).unwrap(), rep,
-                                  Vec::new(), Vec::new(), 0);
-            // A curve lane is shared on a dedup hit -- the caller gets the same pool index --
-            // where a flat one shares only its rows and takes a pool entry of its own. That split
-            // decides every lane index downstream.
-            if let Some(&li) = self.placed.get(&key) {
-                return Ok(li);
-            }
-            let li = self.lane(Placed::Curve { rows, rep, ctls: Vec::new(), routes: Vec::new() });
-            self.placed.insert(key, li);
-            return Ok(li);
-        }
-        let (f, rep) = extract_pulse_program(&lp, &rp, pptr);
-        let cap = self.d.pulse_caps.get(&pptr.to_string()).copied().flatten();
-        let (f, rep) = clip_reach(&f, rep, cap);
-        let st = self.d.pulse_steps.get(&pptr.to_string()).copied().unwrap_or(1);
-        let (vals, rep) = sample(&f, rep, st);
-        let spd = ((st - 1) << 4) as u8;
-        let seq: Vec<(u8, u8)> = vals.into_iter().map(|v| (v, 0)).collect();
-        let (v, r) = compress(&seq, rep);
-        self.place(Tbl::Pulse, &v, r, spd)
+    fn build_pulse(&mut self, pptr: u8) -> usize {
+        let (rows, rep) = extract_pulse_curve(&self.c.ltable[PTBL], &self.c.rtable[PTBL], pptr);
+        let key = (false, serde_json::to_string(&rows).unwrap(), rep, Vec::new(), Vec::new(), 0);
+        self.curve(key, Placed::Curve { rows, rep, ctls: Vec::new(), routes: Vec::new() })
     }
 
-    fn build_filt(&mut self, fptr: u8) -> Result<usize, String> {
-        let (lf, rf) = (self.c.ltable[FTBL].clone(), self.c.rtable[FTBL].clone());
-        if self.d.filt_curve_set.contains(&fptr) {
-            let (rows, rep, ctls, d417, routs) =
-                extract_filt_curve(&lf, &rf, fptr, self.goc_filt_stop);
-            self.filt_d417.insert(fptr, d417);
-            // The ctl travels per row here where the table path carries it per frame; omitted
-            // entirely when the program never sets a passband, which is what leaves the song's
-            // global filter alone (a full-length list of zeros would blank it).
-            let ctl_out: Vec<u8> = if ctls.iter().any(|c| c.is_some()) {
-                ctls.iter().map(|c| c.unwrap_or(0)).collect()
-            } else {
-                Vec::new()
-            };
-            let key = LKey::Curve(true, serde_json::to_string(&rows).unwrap(), rep,
-                                  ctls.iter().map(|c| c.unwrap_or(0)).collect(), routs.clone(),
-                                  d417.unwrap_or(0) & 0x0f);
-            let li = match self.placed.get(&key) {
-                Some(&li) => li, // shared, as above
-                None => {
-                    let li = self.lane(Placed::Curve { rows, rep, ctls: ctl_out, routes: routs });
-                    self.placed.insert(key, li);
-                    li
-                }
-            };
-            if let Some(d) = d417 {
-                self.lane_routing.insert(li, d & 0x0f);
-            }
-            return Ok(li);
-        }
-        let (f, rep0, d417) = extract_filt_program(&lf, &rf, fptr);
-        let cap = self.d.filt_caps.get(&fptr.to_string()).copied().flatten();
-        let (f, rep0) = clip_reach(&f, rep0, cap);
-        let st = self.d.filt_steps.get(&fptr.to_string()).copied().unwrap_or(1);
-        let (vals, rep) = sample(&f, rep0, st);
-        let spd = ((st - 1) << 4) as u8;
+    fn build_filt(&mut self, fptr: u8) -> usize {
+        let (rows, rep, ctls, d417, routes) = extract_filt_curve(&self.c.ltable[FTBL], &self.c.rtable[FTBL], fptr);
         self.filt_d417.insert(fptr, d417);
-        let seq: Vec<(u8, u8)> = vals.into_iter().map(|(v, c)| (v, c.unwrap_or(0))).collect();
-        let (v, r) = compress(&seq, rep);
-        let li = self.place(Tbl::Filt, &v, r, spd)?;
-        if let Some(d) = d417 {
-            self.lane_routing.insert(li, d & 0x0f);
+        // The ctl travels per row here; omitted entirely when the program never sets a passband,
+        // which is what leaves the song's global filter alone (a full-length list of zeros would
+        // blank it).
+        let ctls: Vec<u8> = ctls.into_iter().flatten().collect();
+        let routing = d417.unwrap_or(0) & 0x0f;
+        let key = (true, serde_json::to_string(&rows).unwrap(), rep, ctls.clone(), routes.clone(), routing);
+        let li = self.curve(key, Placed::Curve { rows, rep, ctls, routes });
+        if d417.is_some() {
+            self.lane_routing.insert(li, routing);
         }
-        Ok(li)
+        li
     }
 }
 
@@ -1800,12 +969,12 @@ impl Low {
         self.variant_at.insert(k, di);
         let src = self.instr_at(k.si);
         let (wl, pitch) = if k.wptr != 0 {
-            self.build_wave(k.wptr, src.firstwave)?
+            self.build_wave(k.wptr, src.firstwave)
         } else {
             (self.dummy, self.dummy)
         };
-        let pl = if k.pptr != 0 { self.build_pulse(k.pptr)? } else { self.dummy };
-        let fl = if k.fptr != 0 { self.build_filt(k.fptr)? } else { self.dummy };
+        let pl = if k.pptr != 0 { self.build_pulse(k.pptr) } else { self.dummy };
+        let fl = if k.fptr != 0 { self.build_filt(k.fptr) } else { self.dummy };
         let p = di * 19;
         self.instruments[p + 3] = 0x01;
         self.instruments[p + 4] = src.ad;
@@ -1989,10 +1158,10 @@ impl Low {
                         }
                     }
                 } else if c == C_PULSEPTR {
-                    let l = if dat != 0 { self.build_pulse(dat)? } else { 0 };
+                    let l = if dat != 0 { self.build_pulse(dat) } else { 0 };
                     ptr_cmd = if l > 255 { None } else { Some((CMD_RPT, 2, l as u8)) };
                 } else {
-                    let l = if dat != 0 { self.build_filt(dat)? } else { 0 };
+                    let l = if dat != 0 { self.build_filt(dat) } else { 0 };
                     ptr_cmd = if l > 255 { None } else { Some((CMD_RPT, 3, l as u8)) };
                 }
                 if ptr_cmd.is_none() && dat != 0 {
@@ -2134,31 +1303,12 @@ impl Low {
                 }
                 d
             }
-            &Placed::Flat { tbl, start, end, repeat, speed } => {
-                let src = match tbl {
-                    Tbl::Arp => &self.arp_t, Tbl::Wave => &self.wave_t,
-                    Tbl::Pulse => &self.pulse_t, Tbl::Filt => &self.filt_t,
-                };
-                let hi = end - 1;
-                let lo = start.min(repeat);
-                let mut d = json!({"start": start - lo, "end": hi - lo, "repeat": repeat - lo,
-                                   "speed": speed, "len": hi - lo + 1, "data": &src[lo..=hi]});
-                if tbl == Tbl::Arp {
-                    let fx = &self.fixed_t[lo..=hi];
-                    if fx.iter().any(|&x| x != 0) {
-                        d["fixed"] = json!(fx);
-                    }
-                }
-                if tbl == Tbl::Filt {
-                    let fc = &self.fctl_t[lo..=hi];
-                    if fc.iter().any(|&x| x != 0) {
-                        d["ctl"] = json!(fc);
-                    }
-                }
-                if let Some(&r) = self.lane_routing.get(&li) {
-                    if r != 0 {
-                        d["routing"] = json!(r);
-                    }
+            Placed::Flat { steps, rep, speed } => {
+                let (data, fixed): (Vec<u8>, Vec<u8>) = steps.iter().copied().unzip();
+                let mut d = json!({"start": 0, "end": data.len() - 1, "repeat": rep, "speed": speed,
+                                   "len": data.len(), "data": data});
+                if fixed.iter().any(|&x| x != 0) {
+                    d["fixed"] = json!(fixed);
                 }
                 d
             }
@@ -2168,17 +1318,11 @@ impl Low {
 
 /// Import a GoatTracker song as a v3 editor SaveFile, and what did not come across as it plays
 /// in GoatTracker.
-pub fn import(raw: &[u8], subtune: usize, mult: Option<u32>, goc_filt_stop: bool)
-    -> Result<(Value, super::Notes), String>
-{
+pub fn import(raw: &[u8], subtune: usize, mult: Option<u32>) -> Result<(Value, super::Notes), String> {
     let c = parse(raw, subtune, mult)?;
-    let d = decide(raw, subtune, mult, goc_filt_stop)?;
     let mult = c.mult;
     let mut lw = Low {
-        c, d, goc_filt_stop,
-        arp_t: vec![0; STAGE], wave_t: vec![0; STAGE], pulse_t: vec![0; STAGE],
-        filt_t: vec![0; STAGE], fixed_t: vec![0; STAGE], fctl_t: vec![0; STAGE],
-        cur: [(Tbl::Arp, 1), (Tbl::Wave, 1), (Tbl::Pulse, 1), (Tbl::Filt, 1)].into_iter().collect(),
+        c,
         lanes: Vec::new(), placed: Default::default(), lane_routing: Default::default(),
         dummy: 0,
         wave_prog: Default::default(), wave_pair: Default::default(), filt_d417: Default::default(),
@@ -2212,14 +1356,8 @@ pub fn import(raw: &[u8], subtune: usize, mult: Option<u32>, goc_filt_stop: bool
         lw.notes.changed(&format!("The song's tempos span {spread} frames, more than SIDbase's swing holds over one \
                                    base tempo (7): its EXY funktempo is dropped and its FXY tempos play as plain tempos"), 0);
     }
-    for (steps, what) in [(&lw.d.pulse_steps, N_PULSE_COARSE), (&lw.d.filt_steps, N_FILT_COARSE)] {
-        let n = steps.values().filter(|&&s| s > 1).count() as u32;
-        if n > 0 {
-            lw.notes.changed(what, n);
-        }
-    }
     // Lane 0 is the dummy -- "no program in this slot".
-    lw.dummy = lw.place(Tbl::Pulse, &[(0, 0)], 0, 0)?;
+    lw.dummy = lw.lane(Placed::Flat { steps: vec![(0, 0)], rep: 0, speed: 0 });
     for i in 0..NUM_INSTRUMENTS {
         lw.instr_lanes[i] = vec![lw.dummy; 5];
     }

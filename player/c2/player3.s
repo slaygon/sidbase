@@ -5,7 +5,7 @@
 //     text (song_data.inc, included below at BLOB_ADDR, so c2 assembles it into this image) and as
 //     binary (blob.bin), the same bytes.
 //   * The song's constants are immediates. HR_AD/SR, FIRSTNOHR, OWNER, the filter and volume
-//     seeds, the swing seed and the per-voice gatetimer defaults are values pack3 binds by name
+//     seeds, the swing seed, the per-voice gatetimer defaults and START_LEAD are values pack3 binds by name
 //     (song_defs.inc for c2, symbol bindings for the flat form). Where nothing else writes the
 //     operand it is assembled in place; where the song's own commands move it, init seeds it, so a
 //     second init restarts the song. Every song assembles its own image.
@@ -32,20 +32,43 @@
 //   GATE_TICK      (SidFactory2's rule) a $7f gate-off and a $b4 key-on land the frame after the tick, not
 //                  on the fetch: SidFactory2 publishes its `---` / `+++` one frame after the row's tick
 //                  (the note triggers set the grid); the hard restart alone is early. 21 c a frame
+//   GATE_ON_TICK   (SID-Wizard's rule) the same two land on the tick's own frame, where SID-Wizard runs a row
+//   NOTE_LATE      (SID-Wizard's rule) the tick of a note that ties or slides runs its commands and steps none
+//                  of the voice's programs, and the new pitch -- or the slide's first step -- is the next
+//                  frame's: SID-Wizard writes the waveform register there and nothing else
 //   NDL            a $b7 nn on a note event: the whole note start -- its fetch, the hard restart in it, and its
 //                  tick's event -- nn frames late. The late fetch is the voice's own fetch test, aimed at its
 //                  frame; the late init runs as the voice's own tick frame
 //                  (chan_late), its call in .plain re-pointed for that frame, and the count to it (v_ndl) runs
 //                  from patched code -- so while no note is late a song pays only an event's test, a reload's
 //                  dead load and a $bx prefix's compare
-//   START_ROWS     an export that begins at the loop's start: init runs the sticky command rows in force there
-//                  through apply_cmd, as the editor's seek replays them (start_rows: the voice's offset and the
-//                  row each, $ff after the last); START_PHASE, a value, the swing's step there. Both bound by the
-//                  export alone (`pack3::export::export_view`)
-//   HR_PULSE_HOLD  (SidFactory2's rule) the pulse program stops for the hard-restart window (no TEST, the
-//                  wave walks on): SF2 holds its pulse walker through its two window frames (RUN and PARK are not that)
-//   NOHR_PULSE_HOLD (SidFactory2's rule) the same hold for every note's window, a no-HR
-//                  instrument's included: driver 11's window frames skip its pulse block whatever the HR flag
+//   NST            the Note start command: $b8-$be on an event, what the voice's notes start again from that one on
+//                  (v_nst). NST_P the pulse program runs on, NST_C the cutoff program does, NST_H no hard restart,
+//                  NST_R no gate-off (Re-attack off): each the bit its switch sets there, bound where the song sets
+//                  it. NST_TAB: a prefix is a row of two masks, so the switches its command leaves alone stay (else
+//                  its own low bits are the state); NST_LONG: that row is the byte after a $be. NST_ON: a hard
+//                  restart or a gate-off switched on as well, over the records' own (ins_cls, nst_cls)
+//   START_ROWS     an export that begins at the loop's start: init runs the tempo, swing, volume and Sticky ARP
+//                  rows in force there through apply_cmd, as the editor's seek replays them (start_rows: the
+//                  voice's offset and the row each, $ff after the last); START_PHASE, a value, the swing's step
+//                  there. Both bound by the export alone (`pack3::export::export_view`)
+//   START_STATE START_PLAY START_CHIP   the same export: what else the song played to its start leaves, put in once
+//                  the voices are seated -- how many bytes of the state region, of play's own operands and of
+//                  the chip's registers, each a list of offsets and one of bytes (`pack3::export::start_state`)
+//   START_HELD0 START_HELD1 START_HELD2   the same export, for a voice the start finds in the middle of a note: the
+//                  song reads nothing for it on the frames ahead of the first tick, so init reads its first event
+//   GOFF_LATE      (SID-Wizard's rule) an instrument's gatetimer is its own notes', by the one that is coming:
+//                  every note is read two frames ahead, its voice's pulse program and effect stopped from there,
+//                  and one with a gatetimer of 1 gets its gate-off and its hard restart the frame after (v_goff),
+//                  by the voice's own fetch test aimed at that frame -- no other frame pays for it. The pulse stops
+//                  where the window holds it, and nothing does ahead of a window that parks
+//   LEGATO_STOP    (SID-Wizard's rule) a note with no gate-off ahead of it (LEGATO_INS, NST_R) stops its voice's
+//                  programs at its fetch like one that has
+//   HR_PULSE_HOLD  (the HR window setting's Pulse held) the pulse program stops for the hard-restart window (no
+//                  TEST, the wave walks on): SidFactory2 and SID-Wizard hold their pulse walkers through their two
+//                  window frames (RUN and PARK are not that)
+//   NOHR_PULSE_HOLD the same hold for every note's window, a no-HR instrument's included: both players'
+//                  window frames skip the pulse whatever the instrument's hard restart
 //   ARP_WALK       (SidFactory2's rule) the exception: an outgoing record flagged INSTR_ARP_WALK
 //                  (ins_gt bit 6, an SF2 T3 arpeggio) walks its pulse through the window, as driver 11 does on type 4
 //   ARP_TAB        (SidFactory2's) a record carries an arp program -- a second pitch program on its
@@ -72,6 +95,8 @@
 //                  program that skips the fetch frame lands a frame late from there on (a ramp after a Set)
 //   INS_ROUTE      the instrument routes the filter: bit 7 of ins_gt (SF2's flag $20);
 //                  the note init clears/sets the voice's bit of flt_rout and republishes $d417 (driver 11 $11b7-$11cc, $165f)
+//   INS_HELD       ...in an export cut inside a clip: a note there that goes on with the instrument before it
+//                  names it again and selects nothing -- $b0 nn with bit 7 set
 //   CMD_FROUTE     c_frout: the filter routing nibble alone (SF2's per-voice mask), the resonance
 //                  and the running program's own bits kept (flt_last)
 //   SWING          more than one tick length, or a SWING/TEMPO row: the reload reads the table
@@ -79,6 +104,8 @@
 //   FILTER         a cutoff program exists (the walker and the seize); FILTER_ANY: any voice
 //                  seizes, else the owner voice alone (the cpx at chan_tick.own)
 //   FILT_ROW_ROUTING  filter_law 3 (GoatTracker's rule): the SETF rows carry their program's routing, no flt_rout merge
+//   VOICES_DOWN    every frame runs the voices 3, 2, 1 rather than 1, 2, 3: SID-Wizard's order. Of the notes that
+//                  start on one the last to run has the filter, so the lowest voice's does
 //   FILT_LAST      the filter block runs after the three channel calls,
 //                  which is driver 11's order ($15d0 falls into $15d6) -- SidFactory2's rule, and what
 //                  puts a seize on the frame that made it rather than the one after
@@ -201,7 +228,7 @@
 
 // The code paths that gate prefix-decode tests in fetch: any $bx prefix at all, and any after an
 // instrument prefix.
-#if defined(GLIDE) || defined(GLIDE_FUSED) || defined(ACCENT) || defined(KEYON) || defined(NDL)
+#if defined(GLIDE) || defined(GLIDE_FUSED) || defined(ACCENT) || defined(KEYON) || defined(NDL) || defined(NST)
 #define PFX3 1
 #endif
 #if defined(PFX3) || defined(INSTR_ESC)
@@ -229,6 +256,10 @@
 #error an empty ARP clears ARP_STICKY's selection; without it the packer lowers it as an ARP
 #endif
 
+#if defined(NST_P) && (defined(HR_PULSE_HOLD) || defined(NOHR_PULSE_HOLD))
+#define NST_PK 1             // a program the voice's notes leave running waits out the window: its place is kept
+#endif
+
 // ---- state: parked below the code, cleared whole by init -----------------------------------
         @ = STATE_ADDR
 state_begin:
@@ -249,11 +280,6 @@ v_instr:    @ = @ + 1       // sticky, written at fetch
 v_note:     @ = @ + 1
 v_gate:     @ = @ + 1       // $ff / $fe, ANDed into $d404
 v_wave:     @ = @ + 1
-#ifdef GOFF_LATE
-v_goff:     @ = @ + 1       // GOFF_LATE: the speed_counter value this voice's deferred park
-                            //   is waiting for, 0 = nothing pending. Block B had slots free,
-                            //   so this costs 1 byte of state, not a 21-byte block.
-#endif
             @ = @ + 14
 // block C -- program cursors and the effect slot
 v_waveptr:  @ = @ + 1       // 1-based row, 0 = stopped
@@ -295,11 +321,20 @@ v_newgate:  @ = @ + 1       // $fe gate-off / $ff key-on / 0 none (the fetch wri
 v_gatepend: @ = @ + 1       // the same, moved here by the tick frame; play's reload path applies it the frame after
             @ = @ + 19
 #endif
-#ifdef INS_ROUTE
-// block H -- INS_ROUTE only: the fetch's instrument prefix marks the event (SF2's "instrument selected",
+#if defined(INS_ROUTE) || defined(GATE_ON_TICK) || defined(GOFF_LATE)
+// block H -- INS_ROUTE: the fetch's instrument prefix marks the event (SF2's "instrument selected",
 // $1795,X bit 7), the note init applies the record's routing flag on that mark alone
+#ifdef INS_ROUTE
 v_newins:   @ = @ + 1       // nonzero = this event carried an instrument prefix
-            @ = @ + 14      // one variable at X = 0 / 7 / 14: 15 bytes
+#endif
+#ifdef GATE_ON_TICK
+v_newgate:  @ = @ + 1       // GATE_ON_TICK: the mask a $7f / $b4 decoded at the fetch, for its tick, 0 none
+#endif
+#ifdef GOFF_LATE
+v_goff:     @ = @ + 1       // GOFF_LATE: the gate-off the frame ahead of the note has to make: 0 none, $01 the
+                            //   gate's, $81 a hard restart's
+#endif
+            @ = @ + 14      // one variable at X = 0 / 7 / 14: 15 bytes, 17 with all three
 #endif
 #if defined(FX_VIB) || defined(CMD_VIBSET)
 // block I -- FX_VIB: the voice's Vibrato: the depth byte the note init or
@@ -310,7 +345,13 @@ v_newins:   @ = @ + 1       // nonzero = this event carried an instrument prefix
 v_vdepth:   @ = @ + 1
 v_vstlo:    @ = @ + 1       // the step, 16-bit; a following depth is (freq[n+1] - freq[n]) >> k x m/8
 v_vsthi:    @ = @ + 1
-            @ = @ + 14      // three variables at X = 0 / 7 / 14: 17 bytes
+#ifdef NST
+v_nst:      @ = @ + 1       // NST: the voice's Note start switches (block N in a song with no Vibrato)
+#ifdef NST_PK
+v_pulsekp:  @ = @ + 1       // NST_PK: where a window stopped the pulse program
+#endif
+#endif
+            @ = @ + 14      // three variables at X = 0 / 7 / 14: 17 bytes, 18 under NST, 19 with v_pulsekp
 #endif
 #ifdef ARP_TAB
 // block J -- ARP_TAB only: the second pitch program's cursor, its dwell and who owns the write
@@ -382,6 +423,14 @@ v_ra:       @ = @ + 1       //   the arpeggio's
 v_rf:       @ = @ + 1       //   the cutoff program's, which the seize takes
 #endif
             @ = @ + 14      // one variable at X = 0 / 7 / 14: 15 bytes (five under MS_LANES, six with ARP_TAB: 19, 20)
+#endif
+#if defined(NST) && !defined(FX_VIB) && !defined(CMD_VIBSET)
+// block N -- NST, where there is no block I: what the voice's notes leave running or do without
+v_nst:      @ = @ + 1
+#ifdef NST_PK
+v_pulsekp:  @ = @ + 1       // NST_PK: where a window stopped the pulse program
+#endif
+            @ = @ + 14      // one variable at X = 0 / 7 / 14: 15 bytes, 16 with v_pulsekp
 #endif
 speed_counter: @ = @ + 1
 swing_idx:     @ = @ + 1
@@ -464,8 +513,8 @@ init:
         sta play.ftype+1
         lda #SONG_VOL
         sta play.fvol+1
-        lda #1
-        sta speed_counter            // the first frame is a tick
+        lda #START_LEAD+1            // the first tick comes after the frames its notes are fetched on, as any
+        sta speed_counter            //   other does: they get their hard restart however soon `play` is called
 #ifdef SWING
         lda #(swing_tabs+SWING0)&255 // the initial table's low byte (all tables in one page)
         sta play.swld+1
@@ -513,8 +562,11 @@ init:
 #ifdef MS_CLASS
         jsr msseed                   // MS_CLASS: the voice's own rate class, before the fetch can start a walker
 #endif
-        jsr seqnext                  // orderlist -> sequence, then the first fetch
+        jsr seqnext                  // orderlist -> sequence
+#ifdef START_HELD0
         jsr fetch
+        dec v_dur,x                  // START_HELD: the event is read, and the tick's dec takes it up all the same
+#endif
         // voice 1
         ldx #7
         lda #(ol1)&255
@@ -530,7 +582,10 @@ init:
         jsr msseed
 #endif
         jsr seqnext
+#ifdef START_HELD1
         jsr fetch
+        dec v_dur,x
+#endif
         // voice 2
         ldx #14
         lda #(ol2)&255
@@ -545,8 +600,43 @@ init:
 #ifdef MS_CLASS
         jsr msseed
 #endif
+#if defined(START_STATE) || defined(START_PLAY) || defined(START_CHIP) || defined(START_HELD2)
         jsr seqnext
-        jmp fetch
+#ifdef START_HELD2
+        jsr fetch
+        dec v_dur,x
+#endif
+        // The start point again: what playing the song to it leaves and the above does not, as far as it
+        // is heard -- a sweep still running, the width and the pitch a later note starts from, the note a
+        // key on opens again
+#ifdef START_STATE
+        ldy #START_STATE
+:       ldx start_at-1,y
+        lda start_to-1,y
+        sta state_begin,x
+        dey
+        bne -
+#endif
+#ifdef START_PLAY
+        ldy #START_PLAY
+:       ldx play_at-1,y
+        lda play_to-1,y
+        sta play,x
+        dey
+        bne -
+#endif
+#ifdef START_CHIP
+        ldy #START_CHIP
+:       ldx chip_at-1,y
+        lda chip_to-1,y
+        sta SID,x
+        dey
+        bne -
+#endif
+        rts
+#else
+        jmp seqnext
+#endif
 
 // ---- play: filter first (GT 626-700), then the frame class, then three channel calls ----------
 //
@@ -576,34 +666,11 @@ play:
 #ifdef MULSPEED
         dec ms_i                     // MULSPEED: the frame's first call, then MS_CALLS-1 passes. After the
         bmi .msf                     //   buffer's copy, which every call makes, and before anything that
-        jmp msub                     //   reads the frame's counter (GOFF_LATE's compare would fire on a pass)
+        jmp msub                     //   reads the frame's counter
 .msf:   lda #MS_CALLS-1
         sta ms_i
         lda #MS_VOICES
         sta ms_live
-#endif
-#ifdef GOFF_LATE
-        lda speed_counter            // GOFF_LATE: one compare a frame, not one a voice --
-        cmp #GOFF_FRAME              //   the deferred frame is a property of the tick (the lead is
-        bne .gofdone                 //   uniform per song, which pack3 requires before binding this)
-        ldx #0
-.gofv:  lda v_goff,x
-        beq .gofnext
-        lda #$08                     // the park, deferred: test bit + gate off, programs stopped --
-        sta v_wave,x                 //   the same body as the fetch's `.park`, a frame later
-        lda #0
-        sta v_waveptr,x
-        sta v_pulseptr,x
-        sta v_fx,x
-        sta v_goff,x                 // one-shot
-.gofnext:
-        txa
-        clc
-        adc #7
-        tax
-        cmp #21
-        bne .gofv
-.gofdone:
 #endif
 #ifdef FILT_LAST
         jmp .frame
@@ -744,10 +811,20 @@ play:
         sta v_gatepend+14
 .gp3:
 #endif
-.plain: ldx #0
-.pc0:   jsr chan                     // (.pc0-.pc2: NDL's ndl_patch points a voice's call at chan_late)
-#ifdef BUF_VOICE
+.plain:                              // (.pc0-.pc2, by the voice: NDL's ndl_patch points a voice's call at chan_late)
+#ifdef VOICES_DOWN
+        ldx #14                      // VOICES_DOWN: voice 3 first and voice 1 last
+.pc2:   jsr chan
+#else
         ldx #0
+.pc0:   jsr chan
+#endif
+#ifdef BUF_VOICE
+#ifdef VOICES_DOWN
+        ldx #14
+#else
+        ldx #0
+#endif
         jsr vflush
 #endif
         ldx #7
@@ -756,22 +833,32 @@ play:
         ldx #7
         jsr vflush
 #endif
+#ifdef VOICES_DOWN
+        ldx #0
+.pc0:
+#else
         ldx #14
+.pc2:
+#endif
+#if defined(FILT_LAST) || defined(BUF_VOICE)
+        jsr chan
+#else
+        jmp chan
+#endif
+#ifdef BUF_VOICE
+#ifdef VOICES_DOWN
+        ldx #0
+#else
+        ldx #14
+#endif
 #ifdef FILT_LAST
-.pc2:   jsr chan                     // FILT_LAST: the block is below, so the last call returns here
-#ifdef BUF_VOICE
-        ldx #14
         jsr vflush
-#endif
-        jmp .filt
 #else
-#ifdef BUF_VOICE
-.pc2:   jsr chan
-        ldx #14
         jmp vflush
-#else
-.pc2:   jmp chan
 #endif
+#endif
+#ifdef FILT_LAST
+        jmp .filt                    // FILT_LAST: the block is below, so the last call returns here
 #endif
 #ifdef NDL
 .ndlp:  jmp ndl_count                // NDL: .bplop's target while a late note counts
@@ -796,30 +883,51 @@ play:
         sta seq_p2
         jmp .plain
 #endif
-.tick:  ldx #0
-        jsr chan_tick
-#ifdef BUF_VOICE
-        ldx #0
-        jsr vflush
-#endif
-        ldx #7
-        jsr chan_tick
-#ifdef BUF_VOICE
-        ldx #7
-        jsr vflush
-#endif
+.tick:
+#ifdef VOICES_DOWN
         ldx #14
+#else
+        ldx #0
+#endif
+        jsr chan_tick
+#ifdef BUF_VOICE
+#ifdef VOICES_DOWN
+        ldx #14
+#else
+        ldx #0
+#endif
+        jsr vflush
+#endif
+        ldx #7
+        jsr chan_tick
+#ifdef BUF_VOICE
+        ldx #7
+        jsr vflush
+#endif
+#ifdef VOICES_DOWN
+        ldx #0
+#else
+        ldx #14
+#endif
 #ifdef FILT_LAST
         jsr chan_tick
 #ifdef BUF_VOICE
+#ifdef VOICES_DOWN
+        ldx #0
+#else
         ldx #14
+#endif
         jsr vflush
 #endif
         jmp .filt
 #else
 #ifdef BUF_VOICE
         jsr chan_tick
+#ifdef VOICES_DOWN
+        ldx #0
+#else
         ldx #14
+#endif
         jmp vflush
 #else
         jmp chan_tick
@@ -1315,12 +1423,12 @@ chan_done:
         cmp v_gt,x
         bne pulse
         lda v_dur,x
-#if defined(VIB_OFFSET) || defined(CMD_BENDL) || defined(CMD_ESC)
+#if defined(VIB_OFFSET) || defined(CMD_BENDL) || defined(CMD_ESC) || defined(PULSE_SKIP_TICK)
         bne pulse                    // VIB_OFFSET: `beq fetch` sits at +126 here and the inline pulse
         jmp fetch                    //   writes below push it out of reach; dead under RT_SKIP 0
 #else                                //   anyway (storefreqhi re-enters chan.wavedone). CMD_BENDL's
-        beq fetch                    //   gate in loadregs does the same, and so does CMD_ESC's fetch_cesc
-#endif
+        beq fetch                    //   gate in loadregs does the same, and so do CMD_ESC's fetch_cesc and
+#endif                               //   PULSE_SKIP_TICK's test at pulse
 #endif                               // FX_ON_FETCH: the one test below, on every path into pulse
 pulse:
 #ifdef FX_ON_FETCH
@@ -1512,6 +1620,12 @@ fetch_cesc2:                         // the escaped second prefix
 #endif
 // ---- fetch: decode the next event g frames before its tick, hard restart right here ---------
 fetch:
+#ifdef GOFF_LATE
+        lda v_goff,x                 // GOFF_LATE: the second time by, for a note read last frame (7 c a fetch)
+        beq .read
+        jmp goff_now
+.read:
+#endif
         lda v_seqlo,x
         sta ZP
         lda v_seqhi,x
@@ -1555,7 +1669,14 @@ fetch:
         bcc .noins
 #ifdef BPFX
         cmp #$b0
+#ifdef NST
+        bcs .pfx3t                   // (NST's tests put .bpfx out of this branch's reach)
+#elif defined(GOFF_LATE) || defined(LEGATO_STOP)
+        bcc .ins                     // (and so do theirs)
+        jmp .bpfx
+#else
         bcs .bpfx
+#endif
 #endif
 .ins:   and #$0f                     // stage 2: instrument 0-15
         sta v_instr,x
@@ -1567,8 +1688,17 @@ fetch:
         lda (ZP),y
 .pfx3t:
 #if defined(PFX3) && !defined(FETCH_LADDER)
+#ifdef NST
+        cmp #$b0                     // (NST: .nocmd comes by here too; a $b0 never follows an instrument)
+#else
         cmp #$b1
+#endif
+#if defined(GOFF_LATE) || defined(LEGATO_STOP)
+        bcc .noins                   // (out of reach here as well)
+        jmp .bpfx
+#else
         bcs .bpfx                    // stage 3: glide / accent prefix after the instrument
+#endif
 #endif
 .noins:
 #ifdef FETCH_LADDER
@@ -1607,16 +1737,44 @@ fetch:
         lda v_newflags,x
         bne .fin                     // tie / glide: no gate-off, no hard restart
 #endif
+#ifdef NST_ON
+        jsr nst_cls                  // NST_ON: the record's own two answers, and the voice's switches over them
+        bmi .none                    // no gate-off, so no hard restart
+        asl
+        bmi .gate                    // the gate-off alone
+#else
+#ifdef NST_R
+        lda v_nst,x                  // NST_R: Re-attack switched off, as for a legato record below
+        and #NST_R
+        bne .none
+#endif
 #if (defined(HR) && defined(NOHR)) || defined(LEGATO_INS)
         lda v_instr,x
 #endif
 #ifdef LEGATO_INS
 .flg:   cmp #FIRSTLEGATO             // LEGATO_INS: GT's instrument legato (gatetimer $40) -- its records
-        bcs .fin                     //   sort last: no gate-off and no hard restart (GT 1400-1403)
+        bcs .none                    //   sort last: no gate-off and no hard restart (GT 1400-1403)
 #endif
 #if defined(HR) && defined(NOHR)
 .fnh:   cmp #FIRSTNOHR               // the first no-HR record: pack3 sorts the hard-restart records first
-        bcs .nohr                    // no-HR instrument: gate off, but no ADSR pair (GT 1303-1339)
+        bcs .gate                    // no-HR instrument: gate off, but no ADSR pair (GT 1303-1339)
+#endif
+#ifdef NST_H
+        lda v_nst,x                  // NST_H: the hard restart switched off, as for a no-HR record
+        and #NST_H
+        bne .gate
+#endif
+#endif
+#ifdef GOFF_LATE
+#ifdef HR
+        lda #$81                     // GOFF_LATE: what is due now, or is it the next frame's? A hard restart,
+        jsr goff_wait
+        jmp .hr
+#endif
+.gate:  lda #$01                     //   or a gate-off alone
+        jsr goff_wait
+        jmp .nohr
+.hr:
 #endif
 #ifdef HR
 #ifdef GATE_FIRST
@@ -1631,27 +1789,19 @@ fetch:
         sta SID+5,x
 #endif
 #if defined(HR_PULSE_HOLD) && !defined(NOHR_PULSE_HOLD)
-        lda #0                       // HR_PULSE_HOLD (SidFactory2's rule): the pulse program
+#ifdef NST_PK
+        lda v_pulseptr,x             // NST_PK: where a note that leaves the program running goes on. One
+        beq .hkept                   //   stopped already keeps the place it has: the host runs an event's
+        sta v_pulsekp,x              //   fetch again after an edit
+#endif
+        lda #0                       // HR_PULSE_HOLD (SidFactory2's and SID-Wizard's): the pulse program
         sta v_pulseptr,x             //   stops for the window (the width stays), the wave walks on, no
+#ifdef NST_PK
+.hkept:
+#endif
 #endif                               //   TEST -- as SF2's own window does; the init reseats
                                      //   the instrument's program at the tick (7 c per hard-restarted
                                      //   note; A carries the patched HR_AD here, hence the load)
-#ifdef GOFF_LATE
-        tya                          // GOFF_LATE: the incoming instrument's phase decides, as
-        pha                          //   SID-Wizard's does (`ISHARDR` reads the control byte of the
-        ldy v_instr,x                //   upcoming instrument), so this needs ins_gt indexed by an
-        lda ins_gt,y                 //   instrument while X is the voice -- hence Y, and hence the
-        and #$40                     //   save: `.fin` below reads Y as the pattern pointer, and
-        sta v_goff,x                 //   clobbering it would collapse every note grid. The
-        pla                          //   store doubles as the scratch, so no second state byte: 0
-        tay                          //   when the phase is early, $40 when late.
-        lda v_goff,x
-        beq .parknow                 // early phase (bit 6 clear): park now, and v_goff is already 0
-        lda #GOFF_FRAME              // late: the park waits for speed_counter == the lead - 1, so the
-        sta v_goff,x                 //   gate falls one frame before the note and the fetch stays put
-        jmp .fin                     //   (~20 c, on a fetch frame only -- never per frame)
-.parknow:
-#endif
 #ifdef HR_PARK
         jmp .park                    // PARK style, out of line below: inline it is 19 bytes
 #endif                               //   inside `bcs .bpfx`'s span, which is 2 bytes over
@@ -1660,13 +1810,24 @@ fetch:
         sta v_fx,x                   // HR_QUIET_FX: the outgoing effect stops for the window
 #endif                               // HR_KEEP_FX: GT runs it through the window
 #endif
+#ifndef GOFF_LATE
+.gate:
+#endif
 .nohr:
 #ifdef NOHR_PULSE_HOLD
 #ifdef ARP_WALK
         jsr hold_walk                // ARP_WALK: the hold, or the arpeggio's walk -- out of line, since
 #else                                //   12 bytes inline would put BPFX's `bcs .bpfx` out of reach
-        lda #0                       // NOHR_PULSE_HOLD (SidFactory2's rule): the hold on every note's
+#ifdef NST_PK
+        lda v_pulseptr,x             // (NST_PK: as at HR_PULSE_HOLD's)
+        beq .nkept
+        sta v_pulsekp,x
+#endif
+        lda #0                       // NOHR_PULSE_HOLD: the hold on every note's
         sta v_pulseptr,x             //   window, a no-HR instrument's too -- driver 11's two window
+#ifdef NST_PK
+.nkept:
+#endif
 #endif
 #endif                               //   frames go $1183 -> $1527, past its pulse block, whatever the
                                      //   HR flag. The HR path
@@ -1674,11 +1835,25 @@ fetch:
                                      //   the cursor at .park
         lda #$fe                     // RUN style: gate masked, programs keep walking
         sta v_gate,x
+#ifdef LEGATO_STOP
+        bne .fin                     // always
+.none:
+#if defined(HR_PULSE_HOLD) || defined(NOHR_PULSE_HOLD)
+        jsr goff_hold
+#endif
+        lda #0
+        sta v_fx,x
+#else
+.none:
+#endif
 .fin:   iny                          // peek (GT 1342-1348): $00 next = sequence spent -> resolve at tick 0
         lda (ZP),y
         beq .keep
         tya
 .keep:  sta v_pattptr,x
+#ifdef GOFF_LATE
+.tail:
+#endif
 #if RT_SKIP || defined(FX_ON_FETCH)
 #ifdef PULSE_ON_FETCH
         jmp pulse.pgo                // PULSE_ON_FETCH: the pulse walks on the fetch frame -- SF2 steps its
@@ -1720,8 +1895,8 @@ fetch:
 .store: cmp #$7f
         bne .hold
         lda #$fe                     // $7f gate-off, GoatTracker's rule: the gate mask lands on the fetch frame
-#ifdef GATE_TICK
-        sta v_newgate,x              //   GATE_TICK (SF2): parked for the tick frame (chan_tick applies it)
+#if defined(GATE_TICK) || defined(GATE_ON_TICK)
+        sta v_newgate,x              //   SidFactory2's and SID-Wizard's: parked for the tick frame (chan_tick applies it)
 #else
         sta v_gate,x
 #endif
@@ -1743,6 +1918,34 @@ fetch:
 #endif
 #ifdef BPFX
 .bpfx:
+#ifdef NST
+#if defined(GLIDE) || defined(GLIDE_FUSED) || defined(ACCENT) || defined(KEYON) || defined(NDL) || defined(INSTR_ESC)
+        cmp #$b8
+        bcc .bnst                    // NST: $b8-$be (+5 c on every other $bx prefix)
+#endif
+#ifdef NST_LONG
+        iny                          // $be nn: the row is the next byte, past six different ones
+        lda (ZP),y
+#endif
+#ifdef NST_TAB
+        sty tmp                      // the switches a row leaves alone are the voice's still
+        tay
+        lda v_nst,x
+#ifdef NST_LONG
+        and nst_and,y
+        ora nst_or,y
+#else
+        and nst_and-$b8,y
+        ora nst_or-$b8,y
+#endif
+        ldy tmp
+#endif
+        sta v_nst,x
+        iny
+        lda (ZP),y
+        jmp .pfx3t                   // a glide, accent or key-on may follow it
+.bnst:
+#endif
 #ifdef NDL
         cmp #$b7
         beq .bndl                    // NDL: $b7 nn, a late note (+4 c on a $bx prefix)
@@ -1793,12 +1996,19 @@ fetch:
 #ifdef INSTR_ESC
 .b0:    iny                          // $b0 nn : instrument nn
         lda (ZP),y
+#ifdef INS_HELD
+        and #$7f                     // INS_HELD: with bit 7 set, the instrument the note has already -- not a
+        sta v_instr,x                //   select (+9 c on an escaped select)
+        cmp (ZP),y
+        bne .b0in
+#else
         sta v_instr,x
+#endif
 #ifdef INS_ROUTE
         lda #1
         sta v_newins,x
 #endif
-        jmp .ins2
+.b0in:  jmp .ins2
 #endif
 #if defined(KEYON) || defined(GLIDE_FUSED)
 .bhi:
@@ -1840,8 +2050,8 @@ fetch:
 .b4:
 #ifdef KEYON
         lda #$ff                     // $b4 : key-on on a hold -- the gate rises on the fetch frame,
-#ifdef GATE_TICK
-        sta v_newgate,x              //   GATE_TICK (SF2): on the tick frame instead, as $7e's $138f
+#if defined(GATE_TICK) || defined(GATE_ON_TICK)
+        sta v_newgate,x              //   SidFactory2's and SID-Wizard's: on the tick frame instead, as $7e's $138f
 #else
         sta v_gate,x                 //   where GT2 sets gate = $ff at its gatetimer (gplay.c:923),
 #endif
@@ -1879,9 +2089,105 @@ fetch:
         sta v_wave,x
         lda #0
         sta v_waveptr,x
+#ifndef NST_P
         sta v_pulseptr,x
+#endif
         sta v_fx,x                   // HR_QUIET_FX: the outgoing effect stops for the window
+#ifdef NST_P
+        lda v_nst,x                  // NST_P: the pulse program walks on where the voice's notes leave it running
+        and #NST_P
+        bne .pkd
+        sta v_pulseptr,x
+.pkd:
+#endif
+#ifdef GOFF_LATE
+        lda v_goff,x                 // GOFF_LATE: the second time by has nothing to read
+        beq .pkf
+        jmp goff_now.done
+.pkf:
+#endif
         jmp .fin
+#endif
+
+#if (defined(GOFF_LATE) || defined(LEGATO_STOP)) && (defined(HR_PULSE_HOLD) || defined(NOHR_PULSE_HOLD))
+// ---- the window's pulse hold, for the two that stop the voice's programs out of line. X and Y kept
+goff_hold:
+#ifdef ARP_WALK
+        jmp hold_walk
+#else
+#ifdef NST_PK
+        lda v_pulseptr,x             // (NST_PK: as at HR_PULSE_HOLD's)
+        beq .held
+        sta v_pulsekp,x
+#endif
+        lda #0
+        sta v_pulseptr,x
+.held:  rts
+#endif
+#endif
+
+#ifdef GOFF_LATE
+// ---- GOFF_LATE: a struck note just read, A what it gets ahead of it, $81 a hard restart or $01 a gate-off.
+// Returns where that is to be done now. Where its record's gatetimer is 1 it does not: the voice's pulse and
+// effect stop here, as they do for any note, and the fetch test is aimed at the next frame for the rest
+// (goff_now). X and Y kept
+goff_wait:
+        sta v_goff,x
+#ifdef NDL
+        lda v_ndl,x                  // (a late note's fetch has frames of its own)
+        bne .now
+#endif
+        sty tmp
+        ldy v_instr,x
+        lda ins_gt,y
+        ldy tmp
+        and #$3f
+        cmp #1
+        bne .now
+        sta v_gt,x                   // A = 1
+        pla                          // not back to the caller
+        pla
+#if defined(HR_PULSE_HOLD) || defined(NOHR_PULSE_HOLD)
+        jsr goff_hold
+#endif
+#if !defined(HR_PARK) && !defined(HR_KEEP_FX)
+        lda v_goff,x
+        cmp #1
+        beq .fx                      // (one with no hard restart keeps its effect, whatever its gatetimer)
+        lda #0
+        sta v_fx,x
+.fx:
+#endif
+        jmp fetch.fin
+.now:   lda #0
+        sta v_goff,x
+        rts
+
+// the second time by, on the frame ahead of the note: what v_goff says is left
+goff_now:
+#ifdef HR
+        bpl .gate
+#ifdef GATE_FIRST
+        lda #HR_AD
+        sta SID+5,x
+        lda #HR_SR
+        sta SID+6,x
+#else
+        lda #HR_SR
+        sta SID+6,x
+        lda #HR_AD
+        sta SID+5,x
+#endif
+#ifdef HR_PARK
+        jmp fetch.park               // (back at .done, by the byte)
+#endif
+.gate:
+#endif
+        lda #$fe
+        sta v_gate,x
+.done:  lda #0
+        sta v_goff,x                 // (the fetch test is aimed back by the note's init)
+        jmp fetch.tail
 #endif
 
 #ifdef ARP_WALK
@@ -1897,8 +2203,31 @@ hold_walk:
         ldy tmp
         and #$40
         bne .walk
+#ifdef NST_PK
+        lda v_pulseptr,x             // (NST_PK: as at HR_PULSE_HOLD's)
+        beq .walk
+        sta v_pulsekp,x
+        lda #0
+#endif
         sta v_pulseptr,x             // A = 0: the hold
 .walk:  rts
+#endif
+
+#ifdef NST_ON
+// ---- NST_ON: what the note in hand gets ahead of it: bit 7 no gate-off (and so no hard restart), bit 6
+// no hard restart. ins_cls has the record's own two there; v_nst a switch that is off in the same two, one
+// that is on in the two below them. X and Y kept; the flags are A's
+nst_cls:
+        sty tmp
+        ldy v_instr,x
+        lda v_nst,x
+        asl
+        asl
+        eor #$ff
+        and ins_cls,y
+        ldy tmp
+        ora v_nst,x
+        rts
 #endif
 
 // ---- orderlist: select this voice's next sequence (the first fetch of it follows at its gatetimer frame)
@@ -2015,10 +2344,14 @@ chan_tick:
         cmp #$7e
         bne .note
 .cmd:
-#ifdef GATE_TICK
+#if defined(GATE_TICK) || defined(GATE_ON_TICK)
         lda v_newgate,x              // GATE_TICK: the $7f / $b4 mask the fetch parked goes pending here, on the
         beq .ngt                     //   tick frame, and lands on the frame after it (play's reload path):
+#ifdef GATE_ON_TICK
+        sta v_gate,x                 // GATE_ON_TICK: it lands now
+#else
         sta v_gatepend,x             //   SF2's `---` / `+++` publish one frame after the row's tick
+#endif
         lda #0
         sta v_newgate,x
 .ngt:
@@ -2044,6 +2377,17 @@ chan_tick:
         lda #0
         sta v_newcmd,x
 .nocmd2:
+#endif
+#ifdef NOTE_LATE
+        lda v_newflags,x             // NOTE_LATE: a tie's or a slide's tick ends here (.tie and .chain leave the
+        beq .steps                   //   flags up for it), and the voice goes on from its new note next frame
+        lda #0
+        sta v_newflags,x
+        lda v_wave,x
+        and v_gate,x
+        sta SID+4,x
+        rts
+.steps:
 #endif
         jmp chan
 .note:
@@ -2132,8 +2476,10 @@ chan_tick:
 .grate:
 #endif
         sta v_param,x
+#ifndef NOTE_LATE
         lda #0
         sta v_newflags,x
+#endif
         jmp .cmd
 #endif
 #endif
@@ -2152,7 +2498,9 @@ chan_tick:
 #endif
         tay
         lda #0
+#ifndef NOTE_LATE
         sta v_newflags,x
+#endif
 #ifndef VIB_SF2
         sta v_vibtime,x              // (VIB_SF2 keeps the phase through a tie, as through every note move)
 #endif
@@ -2243,13 +2591,20 @@ chan_tick:
 .rc:    sta v_rc,x
 #endif
 #endif
+#ifdef GOFF_LATE
+        lda #0                       // GOFF_LATE: the column is the coming note's (goff_wait). Nothing is owed past
+        sta v_goff,x                 //   the note, were it a key that struck ahead of the gate-off
+        lda v_gdef,x
+        sta v_gt,x
+#else
         lda ins_gt,y                 // per-instrument g; 0 = the voice's default (no record split)
-#if defined(INS_ROUTE) || defined(ARP_WALK) || defined(GOFF_LATE)
+#if defined(INS_ROUTE) || defined(ARP_WALK)
         and #$3f                     // INS_ROUTE: bit 7 of the column is the routing flag (+2 c);
 #endif                               //   ARP_WALK: bit 6 the arpeggio's window walk
         bne +
         lda v_gdef,x
 :       sta v_gt,x
+#endif
         lda ins_fx,y
         sta v_fx,x
         lda ins_vparam,y
@@ -2281,16 +2636,43 @@ chan_tick:
         and v_gate,x                 //   are still in the chip, and the instrument's AD lands after the
         sta SID+4,x                  //   pointer loads below -- the loads altplayer3.s:854-893 puts between
 #endif                               //   them, which is what decides whether the delay bug fires
-        lda ins_pulse,y
+#ifdef NST_P
+        lda v_nst,x                  // NST_P: the voice's notes leave the pulse program running
+        and #NST_P
+#ifdef NST_PK
+        beq .pnew
+        lda v_pulsekp,x              // NST_PK: on from where the window stopped it, where one did
         beq .nopulse
         sta v_pulseptr,x
         lda #0
+        beq .pkept                   // always
+.pnew:
+#else
+        bne .nopulse
+#endif
+#endif
+        lda ins_pulse,y
+#ifdef NST_PK
+        beq .pkept
+#else
+        beq .nopulse
+#endif
+        sta v_pulseptr,x
+        lda #0
         sta v_plleft,x
+#ifdef NST_PK
+.pkept: sta v_pulsekp,x
+#endif
 .nopulse:
 #ifdef FILTER
 #ifndef FILTER_ANY
 .own:   cpx #OWNER                   // FILTER_OWNER: only the owner voice seizes (the default);
         bne .nofilt                  //   the song's owner, as X (4 = the global lane: no voice)
+#endif
+#ifdef NST_C
+        lda v_nst,x                  // NST_C: ...and the cutoff program
+        and #NST_C
+        bne .nofilt
 #endif
         lda ins_filt,y
         beq .nofilt
@@ -2384,9 +2766,23 @@ chan_tick:
         ldy tmp                      //   has no arpeggio at all
 #endif
 #ifdef ADSR_SF2
+#ifdef NST_ON
+        jsr nst_cls                  // (NST_ON: whether the note had a window, as the fetch found it)
+        and #$c0
+        bne .cadaver
+#else
 #ifdef NOHR
 .fnh2:  cpy #FIRSTNOHR               // ADSR_SF2: a hard-restarted note takes GT2's own order --
         bcs .cadaver                 //   SR, AD, [the command], then the gate, and nothing after.
+#elif defined(LEGATO_INS) && (defined(NST_H) || defined(NST_R))
+        cpy #FIRSTLEGATO             // (a legato record's note had no window either, and is written as one a switch
+        bcs .cadaver                 //   took it from)
+#endif
+#if defined(NST_H) || defined(NST_R)
+        lda v_nst,x                  //   (nor had one a switch took the window from: either bit)
+        and #NST_NW
+        bne .cadaver
+#endif
 #endif
         lda ins_sr,y                 //   A no-HR note keeps Cadaver's order below: it has no
 #ifdef ACCENT

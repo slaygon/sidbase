@@ -11,6 +11,7 @@
 pub mod bend;
 pub mod curve;
 pub mod hostidx;
+pub mod nst;
 pub mod place;
 pub mod image;
 pub mod export;
@@ -214,6 +215,7 @@ pub enum Family {
     Gt,
     Censored,
     Sf2,
+    Sw,
 }
 
 impl Family {
@@ -222,8 +224,66 @@ impl Family {
             Family::Gt => "gt",
             Family::Censored => "censored",
             Family::Sf2 => "sf2",
+            Family::Sw => "sw",
         }
     }
+
+    /// A note's pulse program that sets no width goes on from the one the voice had, as GoatTracker's and
+    /// SID-Wizard's do. Under the other rules it opens on the instrument's own.
+    pub fn width_runs_on(self) -> bool {
+        matches!(self, Family::Gt | Family::Sw)
+    }
+}
+
+/// What a note's hard-restart window does to its voice (`Params::hr_window`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum HrWindow {
+    /// control $08 and every program stopped
+    Stopped,
+    /// the gate off, the programs running
+    Running,
+    /// the gate off, the programs running but the pulse's, which waits for the note
+    PulseHeld,
+}
+
+/// The window `Params::hr_window` gives a song of `family`'s rules: 0 stopped, 1 running as the origin's own
+/// player runs it -- SidFactory2's and SID-Wizard's hold the pulse -- and 2 the pulse held, 3 the pulse
+/// running, under any origin. One resolver, read by the packer and the editor.
+pub fn hr_window_of(code: u8, family: Family) -> HrWindow {
+    match code {
+        0 => HrWindow::Stopped,
+        1 if matches!(family, Family::Sf2 | Family::Sw) => HrWindow::PulseHeld,
+        2 => HrWindow::PulseHeld,
+        _ => HrWindow::Running,
+    }
+}
+
+/// `Params::hr_window` for window `w` under `family`'s rules: the origin's own, 1, where that is it.
+pub fn hr_window_code(w: HrWindow, family: Family) -> u8 {
+    (0..=3).find(|&c| hr_window_of(c, family) == w).unwrap_or(0)
+}
+
+/// Whether an instrument's Gate lead is its own notes' -- how far ahead of each the gate goes off, 1 frame or
+/// the voice's 2 -- as in SID-Wizard's players. Under the other rules it is how far ahead of whichever note
+/// comes after the instrument's.
+pub fn lead_is_the_coming_notes(family: Family) -> bool {
+    family == Family::Sw
+}
+
+/// The frames ahead of a note of instrument `coming` that the gate goes off, over one of `sounding`, as their
+/// leads say; the packer keeps it inside the tick.
+pub fn gate_lead(song: &Song, sounding: usize, coming: usize) -> u32 {
+    let of = |i: usize| song.instr_gt.get(i).map_or(0, |&g| g as u32 & 0x3f);
+    if lead_is_the_coming_notes(family_of_origin(song.params.origin)) {
+        if of(coming) == 1 { 1 } else { 2 }
+    } else {
+        match of(sounding) { 0 => 2, a => a }
+    }
+}
+
+/// Whether a song's pulse programs wait out their notes' windows, which low rastertime takes away.
+pub fn pulse_held(p: &crate::song::Params) -> bool {
+    p.low_raster == 0 && hr_window_of(p.hr_window, family_of_origin(p.origin)) == HrWindow::PulseHeld
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -279,8 +339,8 @@ pub struct Opts {
     pub glide_auto: bool,
     /// Low rastertime (`params.low_raster`). Some rules buy fidelity to the source player with
     /// cycles; this unbinds the ones that are a choice, all at once -- `PULSE_SKIP_TICK`,
-    /// `FX_ON_FETCH`, `GATE_TICK`, `PULSE_ON_FETCH`, `HR_PULSE_HOLD`, `NOHR_PULSE_HOLD`, a
-    /// SidFactory2 song's `RT_SKIP 0`, `FILT_ROW_ROUTING`. It does not touch the code paths bound
+    /// `FX_ON_FETCH`, `GATE_TICK`, `GATE_ON_TICK`, `NOTE_LATE`, `PULSE_ON_FETCH`, `HR_PULSE_HOLD`,
+    /// `NOHR_PULSE_HOLD`, `RT_SKIP 0`, `FILT_ROW_ROUTING`. It does not touch the code paths bound
     /// by what the song's own data needs (`CALCSPEED`, `INS_ROUTE`, `CMD_ESC`, `FW_KEEP`): those
     /// are not a price paid for fidelity, they are what the song says, and switching one off
     /// changes the music.
@@ -368,6 +428,11 @@ pub struct Opts {
     /// is rated from the song's tick lengths, which miss the frames the player skips: the fetch
     /// before every event, a hard restart's window, a note's own wave rows, a tempo change.
     pub bend_frames: Option<std::sync::Arc<bend::Measured>>,
+    /// CMD_BND: the lines themselves, where the song is an export's cut of a longer one: the whole song's,
+    /// which can run in from before the cut and out past its end, and whose calls its own swing counts.
+    pub bend_lines: Option<std::sync::Arc<bend::Lines>>,
+    /// The same for the Fused glide rule's slides, by (voice, tick), whose curves leave from the note before.
+    pub fused_slides: Option<std::sync::Arc<HashMap<(usize, u32), fuse::Fused>>>,
     /// Measure `bend_frames` where the song has bend lines. Off only for a restage in the middle
     /// of a gesture, which is rated from the estimate and restaged exactly when the gesture ends.
     pub exact_bends: bool,
@@ -381,6 +446,62 @@ pub struct Opts {
     /// (`START_PHASE`). Empty and 0 everywhere else.
     pub start: Vec<(u8, [u8; 3])>,
     pub swung: u32,
+    /// ...the shortest tick of the whole song, which its gate leads keep to wherever it lies.
+    pub shortest_tick: Option<u32>,
+    /// ...and that the whole song runs its filter after the voices (`FILT_LAST`), which an export of a stretch
+    /// with no filter program in it would not: what a command or an instrument there sets of the filter or the
+    /// volume would reach the chip a call later.
+    pub filt_after: bool,
+    /// The notes, as (voice, tick), that go on with the instrument of the note before them though a cut of
+    /// their clip comes between the two (`Song::held_at`): a piece of a clip names its first note's
+    /// instrument, which under `INS_ROUTE` would route the filter again (`INS_HELD`).
+    pub held: Vec<(u8, u32)>,
+    /// What each voice's Note start switches are set to at that start (`nst`, `Song::switched_at`).
+    pub switched: [u8; 3],
+    /// ...and what else the song played to that start leaves the player, with what the image has to
+    /// have for it (`export::start_state`).
+    pub start_state: StartState,
+    pub start_needs: Vec<StartNeed>,
+    /// ...the voices it is in the middle of something on, which have nothing to read on the frames ahead
+    /// of the start: `init` reads theirs. And how many frames those are (`Packed::start_lead`), where the song says.
+    pub start_held: [bool; 3],
+    pub start_lead: Option<u8>,
+}
+
+/// The bytes the `init` of an export that starts past the song's top puts in once it has seated the
+/// voices, each an offset and the byte: into the state region, into `play`'s own operands from `play`,
+/// and the chip's registers (`START_STATE`, `START_PLAY`, `START_CHIP`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StartState {
+    pub state: Vec<(u8, u8)>,
+    pub play: Vec<(u8, u8)>,
+    pub chip: Vec<(u8, u8)>,
+}
+
+/// What an export that starts past the song's top needs packed for its start alone: what the song is in
+/// the middle of there and nothing in the exported stretch has.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StartNeed {
+    /// an instrument, as if a note played it
+    Instr(u8),
+    /// a command, for the program it points at or the effect it starts
+    Cmd([u8; 3]),
+    /// a slide: its effect (2, 3 or 6) and its rate, a speed-table entry
+    Slide(u8, (u8, u8)),
+    Line(bend::Line),
+    /// the code path that moves a cutoff program's jumps with a command on its note's step (`CUT_START`)
+    CutStart,
+    /// the cutoff pool's page its filter program is on, where `init` leaves the walker on the other
+    Page(u8),
+}
+
+impl StartState {
+    /// Each list as (the define that counts it, its two sections, the list).
+    fn lists(&self) -> [(&'static str, [&'static str; 2], &[(u8, u8)]); 3] {
+        [("START_STATE", ["start_at", "start_to"], &self.state),
+         ("START_PLAY", ["play_at", "play_to"], &self.play),
+         ("START_CHIP", ["chip_at", "chip_to"], &self.chip)]
+    }
 }
 
 impl Default for Opts {
@@ -390,7 +511,8 @@ impl Default for Opts {
             gstagger: false, fold: false, cut_step: 1, cmd_esc: false, clipstagger: false, low_raster: false, buffered: false, buffer_voice: false, cutoff_seed: CutoffSeed::Auto, filt_last: FiltLast::Auto, family: Family::Gt,
             blob_addr: 0x1000, zp: None, pad_trim: false, cmd_pad: 0, compact: false, state_addr: None,
             song_name: String::new(), audition: Vec::new(), live_tie: false, live_vib: None, live_arp: false,
-            bend_probe: false, bend_frames: None, exact_bends: true, song_loop: None, start: Vec::new(), swung: 0,
+            bend_probe: false, bend_frames: None, bend_lines: None, fused_slides: None, exact_bends: true, song_loop: None, start: Vec::new(), swung: 0,
+            shortest_tick: None, filt_after: false, held: Vec::new(), switched: [0; 3], start_state: StartState::default(), start_needs: Vec::new(), start_held: [false; 3], start_lead: None,
         }
     }
 }
@@ -437,31 +559,31 @@ impl Opts {
 }
 
 /// The routing nibble a SETF row is baked with: under filter rule 3 (GoatTracker's) the program's
-/// own (`Lane::routing`); under rule 2 on a SidFactory2 song likewise -- SF2's `$d417` low nibble
-/// is the running program's channel bits | the per-voice mask, and the mask rides in `flt_rout`
-/// (the song's `SONG_FILTER`, then `CMD_FROUTE`), so the row carries only the program's bits, 0
-/// included; otherwise the song's.
+/// own (`Lane::routing`); under rule 2 on a SidFactory2 or a SID-Wizard song likewise -- SF2's `$d417`
+/// low nibble is the running program's channel bits | the per-voice mask, and the mask rides in
+/// `flt_rout` (the song's `SONG_FILTER`, then `CMD_FROUTE`), so the row carries only the program's bits,
+/// 0 included; otherwise the song's.
 fn lane_routing(law: u8, family: Family, l: &Lane, song: u8) -> u8 {
     if program_routes(law, family) { l.routing & 0x0f } else { song }
 }
 
-/// The `Family` a song's origin binds: CensorEd's for a CensorEd song and a SID-Wizard one,
-/// SidFactory2's for its own, and GoatTracker's for everything else -- SIDbase's own songs among
-/// them, as an unset origin's. The one origin -> `Family` table: the Settings page asks it rather
-/// than keeping a copy.
+/// The `Family` a song's origin binds: CensorEd's, SidFactory2's and SID-Wizard's for their own songs,
+/// and GoatTracker's for everything else -- SIDbase's own songs among them, as an unset origin's. The
+/// one origin -> `Family` table: the Settings page asks it rather than keeping a copy.
 pub fn family_of_origin(origin: u8) -> Family {
     use crate::song::{ORIGIN_GT, ORIGIN_NATIVE, ORIGIN_SF2, ORIGIN_SIDBASE, ORIGIN_SW};
     match origin {
-        ORIGIN_NATIVE | ORIGIN_SW => Family::Censored,
+        ORIGIN_NATIVE => Family::Censored,
         ORIGIN_SF2 => Family::Sf2,
+        ORIGIN_SW => Family::Sw,
         ORIGIN_GT | ORIGIN_SIDBASE => Family::Gt,
         _ => Family::Gt,
     }
 }
 
 /// The filter rule a song packs under: its own `filter_law`, or at 0 ("the origin's default") the
-/// rule its origin's player follows -- CensorEd's owner voice (1), SidFactory2's any voice (2),
-/// GoatTracker's any voice with the program's routing (3). One resolver, read by the packer and
+/// rule its origin's player follows -- CensorEd's owner voice (1), SidFactory2's and SID-Wizard's any
+/// voice (2), GoatTracker's any voice with the program's routing (3). One resolver, read by the packer and
 /// by the editor's routing row, so each origin follows its own rules.
 ///
 /// A file with no origin keeps the rule it was saved under, which is 1: the SID-Wizard imports
@@ -472,7 +594,7 @@ pub fn family_of_origin(origin: u8) -> Family {
 pub fn filter_law_for(p: &crate::song::Params, family: Family) -> u8 {
     match p.filter_law {
         0 if p.origin == crate::song::ORIGIN_UNSET => 1,
-        0 => match family { Family::Censored => 1, Family::Sf2 => 2, Family::Gt => 3 },
+        0 => match family { Family::Censored => 1, Family::Sf2 | Family::Sw => 2, Family::Gt => 3 },
         law => law,
     }
 }
@@ -481,13 +603,13 @@ pub fn filter_law_for(p: &crate::song::Params, family: Family) -> u8 {
 /// 0 resolved per origin. The head is CensorEd's alone: a sound's filter start published for a frame
 /// ahead of its program, under the one pass band and routing a CensorEd song has. Elsewhere a note's
 /// first filtered frame is its program's first value, with that program's filter control: hold on
-/// a SidFactory2 song, none on a GoatTracker one, whose filter tables anchor themselves with their
-/// own set rows, and fold on a SIDbase one. A SIDbase curve may open on a ramp, which adds to the
+/// a SidFactory2 song, none on a GoatTracker or a SID-Wizard one, whose filter tables anchor themselves
+/// with their own set rows, and fold on a SIDbase one. A SIDbase curve may open on a ramp, which adds to the
 /// running cutoff, so it takes that first value from the instrument's Start: unseeded, every key
 /// carries on from where the last one left the cutoff and wraps past $ff.
 pub fn cutoff_seed_for(p: &crate::song::Params, family: Family) -> u8 {
     match p.cutoff_seed {
-        0 if family == Family::Censored && p.origin != crate::song::ORIGIN_SW => 1,
+        0 if family == Family::Censored => 1,
         0 if family == Family::Sf2 => 3,
         0 if p.origin == crate::song::ORIGIN_SIDBASE => 2,
         0 => 4,
@@ -496,23 +618,24 @@ pub fn cutoff_seed_for(p: &crate::song::Params, family: Family) -> u8 {
 }
 
 /// The bits a song's filter curves reach the chip in, 11 or 8 (`Params::cutoff_bits`: 1 = 8, 2 = 11),
-/// with 0 resolved per origin: 11 for a SidFactory2 song, whose driver writes $d415, and for a
-/// SIDbase song; 8 everywhere else, as GoatTracker's player writes $d416 alone.
+/// with 0 resolved per origin: 11 for a SidFactory2 and a SID-Wizard song, whose drivers write $d415, and
+/// for a SIDbase song; 8 everywhere else, as GoatTracker's player writes $d416 alone.
 /// What the song asks for, not what binds: `FILT_LO` needs a program with a fraction to publish, and
 /// low rastertime takes it away.
 pub fn cutoff_bits_for(p: &crate::song::Params, family: Family) -> u8 {
     match p.cutoff_bits {
         1 => 8,
         2 => 11,
-        _ if family == Family::Sf2 || p.origin == crate::song::ORIGIN_SIDBASE => 11,
+        _ if matches!(family, Family::Sf2 | Family::Sw) || p.origin == crate::song::ORIGIN_SIDBASE => 11,
         _ => 8,
     }
 }
 
 /// Whether a filter program's own routing reaches the chip under a (resolved) rule: GoatTracker's,
-/// and SidFactory2's rule on a SidFactory2 song, whose programs carry their channel bits.
+/// and SidFactory2's rule on a SidFactory2 song, whose programs carry their channel bits, or on a
+/// SID-Wizard one, whose instruments each route their voice and whose programs add theirs to it.
 pub fn program_routes(law: u8, family: Family) -> bool {
-    law == 3 || (law == 2 && family == Family::Sf2)
+    law == 3 || (law == 2 && matches!(family, Family::Sf2 | Family::Sw))
 }
 
 /// A song's resolved filter rule and its `Family`, as the packer binds them.
@@ -527,16 +650,40 @@ pub fn compat_for_song(song: &Song) -> bool {
     Opts::for_song(song, "").family == Family::Censored
 }
 
-/// Whether a song packs under GoatTracker's rules (`Family::Gt`) as the editor packs it, which
-/// is what decides whether a generated pulse sweep folds its start into the first step.
-pub fn gt_family_for_song(song: &Song) -> bool {
-    Opts::for_song(song, "").family == Family::Gt
+/// Whether a song packs under rules that carry the pulse width on from note to note (`Family::width_runs_on`)
+/// as the editor packs it, which is what decides whether a generated pulse sweep folds its start into the
+/// first step.
+pub fn width_runs_on_for_song(song: &Song) -> bool {
+    Opts::for_song(song, "").family.width_runs_on()
 }
 
 /// Whether a song packs under SidFactory2's rules, which decides the rule an instrument's table
 /// vibrato plays by (VIB_SF2: the entry is a leg length and a shift) and so what its knobs mean.
 pub fn sf2_family_for_song(song: &Song) -> bool {
     Opts::for_song(song, "").family == Family::Sf2
+}
+
+/// The frames a slide to a note moves on, from its note's tick on.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SlideFrames {
+    /// every frame but each tick's own (`RT_SKIP 1`)
+    NotTicks,
+    /// every frame (`RT_SKIP 0`)
+    Every,
+    /// every frame but its note's own (`NOTE_LATE`)
+    NotNotes,
+}
+
+/// Which of them a song's slides move on, whether or not it has one yet.
+pub fn slide_frames_for_song(song: &Song) -> SlideFrames {
+    let (p, family) = (&song.params, Opts::for_song(song, "").family);
+    let ticks = family == Family::Censored
+        || p.low_raster == 0 && (p.fx_tick0 == 2 || p.fx_tick0 != 1 && matches!(family, Family::Sf2 | Family::Sw));
+    match ticks {
+        false => SlideFrames::NotTicks,
+        true if family == Family::Sw && p.low_raster == 0 => SlideFrames::NotNotes,
+        true => SlideFrames::Every,
+    }
 }
 
 /// Arpeggio lane (`params.arp_lane`): 1 off, 2 on, 0 the origin's default -- on for a SidFactory2
@@ -556,10 +703,10 @@ pub fn arp_lane_for_song(song: &Song) -> bool {
 }
 
 /// Vibrato centring (`params.vib_centre`): 1 off, 2 on, 0 the origin's default -- off under
-/// GoatTracker's rules alone. The packer asks it for VIB_CENTRE and the vibrato generator for its
+/// GoatTracker's and SID-Wizard's rules. The packer asks it for VIB_CENTRE and the vibrato generator for its
 /// curve (`song::vibgen_rows`), so an odd leg swings the same way from either.
 pub fn vib_centre_on(vib_centre: u8, family: Family) -> bool {
-    match vib_centre { 1 => false, 2 => true, _ => family != Family::Gt }
+    match vib_centre { 1 => false, 2 => true, _ => !matches!(family, Family::Gt | Family::Sw) }
 }
 
 pub fn vib_centre_for_song(song: &Song) -> bool {
@@ -583,13 +730,14 @@ pub fn arp_first_short_for_song(song: &Song) -> bool {
 pub fn family_of_json(text: &str) -> Family {
     let v = serde_json::from_str::<serde_json::Value>(text).ok();
     // The origin field the importer writes decides first (song.rs ORIGIN_*: 1 CensorEd, 2 GT,
-    // 3 SF2, 4 SID-Wizard -- whose rules are the CensorEd bindings -- and 5 SIDbase, GoatTracker's
-    // rules); a file without it (0, a file saved before the field existed) falls back to the
+    // 3 SF2, 5 SIDbase, GoatTracker's rules, 6 SID-Wizard, and 4, SID-Wizard's number while its rules
+    // were CensorEd's); a file without it (0, a file saved before the field existed) falls back to the
     // presence rule.
     match v.as_ref().and_then(|v| v.get("params")?.get("origin")?.as_u64()) {
         Some(1) | Some(4) => return Family::Censored,
         Some(2) | Some(5) => return Family::Gt,
         Some(3) => return Family::Sf2,
+        Some(6) => return Family::Sw,
         _ => {}
     }
     match v.as_ref().and_then(|v| v.get("params")?.get("adsr_sf2")?.as_u64()) {
@@ -655,12 +803,12 @@ pub fn vib_values_ok(leg: u8, follows: bool, depth: u8, delay: u8) -> Result<(),
 #[derive(Clone, Debug, Default)]
 pub struct Axes3 {
     pub hr_park: bool,
-    /// A per-instrument late gate-off phase: the park falls one frame before the note instead of
-    /// at the fetch, so the data fetch does not move (record byte 15 bit 3, carried in ins_gt bit
-    /// 6). Bound by what the song's data needs, like `CMD_ESC` -- not an origin's rule, so any song may
-    /// author it. Needs a uniform lead (the deferred frame is a per-song immediate) and a lead of
-    /// at least 2 (at 1 the deferred frame would be the tick).
+    /// SID-Wizard's Gate lead, its own notes' (`lead_is_the_coming_notes`): every note is read the voice's lead
+    /// ahead, and one whose instrument has a lead of 1 gets its gate-off and its hard restart the frame
+    /// before it. Bound where a played instrument has that lead
     pub goff_late: bool,
+    /// ...and a note with no gate-off at all stops the pulse and the effect before it just the same
+    pub legato_stop: bool,
     /// A late note: a `$b7 nn` on a note event, from a note step's delay (flag bits 1-3) -- its
     /// fetch, the hard restart in it and its tick's event all nn frames late.
     pub ndl: bool,
@@ -695,15 +843,22 @@ pub struct Axes3 {
     /// SidFactory2's rule: a `$7f` gate-off and a `$b4` key-on land on the tick frame, not the
     /// fetch (driver 11 runs `---` / `+++` at the row; the hard restart alone is early)
     pub gate_tick: bool,
-    /// SidFactory2's hard-restart window: the pulse program stops for the window (no TEST, the
-    /// wave walks on), as SF2's own export holds its pulse walker
+    /// SID-Wizard's: the two land on the tick's own frame, where it runs the row and the register write
+    /// is the same frame's -- `gate_tick`'s is the frame after
+    pub gate_on_tick: bool,
+    /// SID-Wizard's tick for a note that ties or slides: the row's commands and the waveform register
+    /// and nothing else, so the voice's programs lose no step they should have had and the new pitch, or
+    /// the slide's first step, is the next frame's. Bound where the song has a tie or a slide
+    pub note_late: bool,
+    /// The window that holds the pulse (`HrWindow::PulseHeld`): the pulse program stops for it (no
+    /// TEST, the wave walks on), as SidFactory2's and SID-Wizard's own players hold their pulse walkers
     pub hr_pulse_hold: bool,
     /// SidFactory2's fetch frame: the fetching voice runs the pulse walker there (no effect).
     /// Driver 11 steps its pulse program on every frame and reads rows at the tick, so skipping
     /// the pulse on the fetch frame would put every program a frame late past its fetch
     pub pulse_on_fetch: bool,
-    /// `HR_PULSE_HOLD`'s hold for every note's window, not only a hard-restarted one's -- driver
-    /// 11 skips its pulse block in the window whatever the instrument's HR flag, so without it an
+    /// `HR_PULSE_HOLD`'s hold for every note's window, not only a hard-restarted one's -- both players
+    /// skip the pulse in the window whatever the instrument's HR flag, so without it an
     /// `INSTR_NO_HR` instrument's outgoing program walks on. Bound only where a no-HR instrument
     /// exists, so a song without one keeps its image
     pub nohr_pulse_hold: bool,
@@ -739,6 +894,10 @@ pub struct Axes3 {
     /// one frame late. Costs a `jmp` in, a `jsr` for the last call, a `jmp` back and an `rts` a
     /// frame; off under low rastertime, where the lag comes back
     pub filt_last: bool,
+    /// The frame runs the voices 3, 2, 1, SID-Wizard's order: the last of them to start a filter program has it,
+    /// so of notes that start together the lowest voice's does. Costs nothing. A pass of the Instruments
+    /// multispeed, which starts no note, still runs them 1, 2, 3
+    pub voices_down: bool,
     /// The cutoff's low three bits to `$d415`, which driver 11 publishes. Bound for a SidFactory2
     /// song where a placed cutoff program carries a fraction (`Pool::frac`), off under low
     /// rastertime; 18 c a call
@@ -793,6 +952,7 @@ pub struct Axes3 {
     pub instr_esc: bool,     // a $b0 nn instrument prefix
     pub cmd_esc: bool,       // a $bf nn command prefix (a row past 64)
     pub ins_route: bool,     // an instrument routes the filter (gatetimer column bit 7; SF2's flag $20)
+    pub ins_held: bool,      // ...and a cut's note names one it has already (`Opts::held`)
     pub swing: bool,         // the reload reads the table (else TEMPO_IMM)
     pub filter: bool,        // a cutoff program exists
     pub fx_cvib: bool,       // fx 5 exists
@@ -852,13 +1012,13 @@ pub fn cmd_axis(op: u8) -> Option<&'static str> {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-enum OvrVal {
+pub(crate) enum OvrVal {
     Int(u32),
     Pair(u32, u32),
 }
 
 /// A folded-command variant's overrides, sorted by name.
-type Ovr = Vec<(&'static str, OvrVal)>;
+pub(crate) type Ovr = Vec<(&'static str, OvrVal)>;
 
 /// A record key: `(instrument, keep_f, gv[, ovr])`.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -922,6 +1082,9 @@ pub struct Cols {
     pub rc: Option<Vec<u8>>,
     /// MS_LANES: each record's rate profile, an index into the `ms_p*` sections (tier 3)
     pub rprof: Option<Vec<u8>>,
+    /// NST_ON: what each record's instrument has itself, in the two bits `nst_cls` reads -- no gate-off, no
+    /// hard restart (`nst::GOFF_OFF`, `nst::HR_OFF`)
+    pub cls: Option<Vec<u8>>,
 }
 
 impl Cols {
@@ -951,6 +1114,9 @@ impl Cols {
         }
         if let Some(g) = &self.rprof {
             v.push(("ins_rprof", g));
+        }
+        if let Some(g) = &self.cls {
+            v.push(("ins_cls", g));
         }
         v
     }
@@ -1127,8 +1293,6 @@ pub struct Packed {
     pub firstnohr: u8,
     /// the first legato record (`LEGATO_INS`): legato records sort after every other record
     pub firstlegato: u8,
-    /// GOFF_LATE: the speed_counter value a deferred park fires on (the lead - 1)
-    pub goff_frame: u8,
     /// WAVE_ACC_ROW: the merged wave table's first row of an accumulating program (1-based); every
     /// program before it is read as offsets from the note. 0 without the arm.
     pub acc_row: u8,
@@ -1174,23 +1338,36 @@ pub struct Packed {
     /// What every capped table holds and who filled it. The same value a refused
     /// lowering hands back through `lower_caps`, so the caps view reads one shape either way.
     pub caps: Caps,
-    /// CMD_BND: every bend line lowered, which a probe run of the image is measured against.
+    /// CMD_BND: every bend line lowered, which a probe run of the image is measured against, and the
+    /// rows that play them.
     pub bend_spans: Vec<bend::Span>,
+    pub bend_lines: bend::Lines,
+    /// The Fused glide rule's slides, by (voice, tick).
+    pub fused_slides: HashMap<(usize, u32), fuse::Fused>,
     /// `Opts::live_vib`'s two command rows: the preset's and the return's.
     pub live_rows: Option<(u8, u8)>,
     /// `Opts::live_arp`'s, a voice: the command row entering it, and its region's first cell in the
     /// arp pool (1-based, as the player's cursor).
     pub live_arp: Option<[(u8, u8); 3]>,
     /// `Opts::start`'s rows as `init` runs them, (the voice's offset, the row) each (`START_ROWS`),
-    /// and the swing's index there (`START_PHASE`).
+    /// the swing's index there (`START_PHASE`), and `Opts::start_state`.
     pub start_rows: Vec<u8>,
     pub start_phase: u8,
+    pub start_state: StartState,
+    /// The frames the first tick comes after, its notes fetched on them (`START_LEAD`), and the voices `init` fetches
+    /// for instead (`START_HELD0` to `2`, `Opts::start_held`).
+    pub start_lead: u8,
+    pub start_held: [bool; 3],
+    /// the song's shortest tick, in frames
+    pub shortest_tick: u32,
     /// `NDL`: how many frames late a note may be -- the shortest tick less one less the longest
     /// gatetimer, past which `lower` refuses one.
     pub ndl_room: u32,
     /// CUT_START: each cutoff command whose move takes a jump of its note's program past $00 or
     /// $ff, where the player's byte wraps. Host-side, for the editor to warn about.
     pub cut_wraps: Vec<CutWrap>,
+    /// The Note start commands, as the streams' prefixes have them.
+    pub nst: nst::Nst,
 }
 
 /// A cutoff command on a restarting note (CUT_START) whose move wraps one of its program's jumps:
@@ -1243,6 +1420,14 @@ fn pylist<T: std::fmt::Display>(xs: &[T]) -> String {
 
 fn nonempty(v: &[u8]) -> Vec<u8> {
     if v.is_empty() { vec![0] } else { v.to_vec() }
+}
+
+/// The calls a song starts ahead of its first tick, whose notes are fetched by gatetimers of up to `gate`, so that they
+/// have their hard restart too: whole frames of `calls`, which leaves the ticks of a multispeed song on the calls of a
+/// frame they would come on with none ahead. An export from the loop's start is put as the song stands there, in a tick of
+/// at least `room` calls, and has no more than that holds.
+pub(crate) fn start_lead(gate: u8, calls: u8, room: Option<u32>) -> u8 {
+    Some(gate.next_multiple_of(calls)).filter(|&w| room.is_none_or(|r| (w as u32) < r)).unwrap_or(gate)
 }
 
 /// Multispeed's Instruments mode: the calls a frame and the passes' voices for
@@ -1431,6 +1616,10 @@ impl Packed {
                 }
             }
         }
+        if self.nst.used != 0 && !self.nst.direct {
+            push("nst_and", nonempty(&self.nst.rows.iter().map(|o| o.keep).collect::<Vec<u8>>()), false);
+            push("nst_or", nonempty(&self.nst.rows.iter().map(|o| o.set).collect::<Vec<u8>>()), false);
+        }
         if !self.bnl.is_empty() {
             for (name, w, sh) in [("bnl_rfr", 0, 0), ("bnl_rlo", 0, 8), ("bnl_rhi", 0, 16), ("bnl_tlo", 1, 0),
                                   ("bnl_thi", 1, 8), ("bnl_clo", 2, 0), ("bnl_chi", 2, 8)] {
@@ -1440,6 +1629,13 @@ impl Packed {
         // the start point's rows (`Opts::start`): the voice's offset and the row each, $ff after the last
         if !self.start_rows.is_empty() {
             push("start_rows", self.start_rows.iter().copied().chain([0xff]).collect(), false);
+        }
+        // ...and the bytes it puts in after them (`StartState`): where, and what
+        for (_, [at, to], list) in self.start_state.lists() {
+            if !list.is_empty() {
+                push(at, list.iter().map(|x| x.0).collect(), false);
+                push(to, list.iter().map(|x| x.1).collect(), false);
+            }
         }
         for (name, col) in self.cols.named() {
             push(name, nonempty(col), false);
@@ -1629,7 +1825,6 @@ impl Packed {
         put("HR_SR", format!("${:02x}", self.hr_sr));
         put("FIRSTNOHR", format!("{}", self.firstnohr));
         put("FIRSTLEGATO", format!("{}", self.firstlegato));
-        put("GOFF_FRAME", format!("{}", self.goff_frame));
         put("ACC_ROW", format!("{}", self.acc_row));
         put("HR_G", format!("{}", self.g));
         put("SONG_FILTER", format!("${:02x}", self.filter));
@@ -1640,6 +1835,7 @@ impl Packed {
         put("G_V0", format!("{}", self.g_voice[0]));
         put("G_V1", format!("{}", self.g_voice[1]));
         put("G_V2", format!("{}", self.g_voice[2]));
+        put("START_LEAD", format!("{}", self.start_lead));
         put("OWNER", format!("{}", self.owner));
         put("MS_CALLS", format!("{}", self.multi.max(1)));
         put("MS_VOICES", format!("{}", self.ms_voices));
@@ -1656,9 +1852,21 @@ impl Packed {
         if self.start_phase != 0 {
             put("START_PHASE", format!("{}", self.start_phase));
         }
+        for (name, _, list) in self.start_state.lists() {
+            if !list.is_empty() {
+                put(name, format!("{}", list.len()));
+            }
+        }
+        for (v, _) in self.start_held.iter().enumerate().filter(|h| *h.1) {
+            put(["START_HELD0", "START_HELD1", "START_HELD2"][v], "1".into());
+        }
+        // the Note start commands: rules too, since the streams and the two tables are in their form
+        for (name, v) in self.nst.defs() {
+            put(name, format!("{v}"));
+        }
         let a = &self.axes;
         for (on, name) in [
-            (a.hr_park, "HR_PARK"), (a.goff_late, "GOFF_LATE"), (a.wave_acc, "WAVE_ACC"),
+            (a.hr_park, "HR_PARK"), (a.goff_late, "GOFF_LATE"), (a.legato_stop, "LEGATO_STOP"), (a.wave_acc, "WAVE_ACC"),
             (a.wave_acc_row, "WAVE_ACC_ROW"),
         ] {
             if on { put(name, "1".into()) }
@@ -1678,8 +1886,9 @@ impl Packed {
             (a.filt_row_routing, "FILT_ROW_ROUTING"), (a.pulse_skip_tick, "PULSE_SKIP_TICK"),
             (a.pulse_skip_seq, "PULSE_SKIP_SEQ"),
             (a.fx_on_fetch, "FX_ON_FETCH"), (a.gate_tick, "GATE_TICK"),
+            (a.gate_on_tick, "GATE_ON_TICK"), (a.note_late, "NOTE_LATE"),
             (a.hr_pulse_hold, "HR_PULSE_HOLD"), (a.pulse_on_fetch, "PULSE_ON_FETCH"),
-            (a.nohr_pulse_hold, "NOHR_PULSE_HOLD"), (a.arp_walk, "ARP_WALK"), (a.vib_sf2, "VIB_SF2"), (a.vib_centre, "VIB_CENTRE"), (a.arp_sf2, "ARP_SF2"), (a.arp_sticky, "ARP_STICKY"), (a.fx_late, "FX_LATE"), (a.filt_lo, "FILT_LO"), (a.filt_last, "FILT_LAST"),
+            (a.nohr_pulse_hold, "NOHR_PULSE_HOLD"), (a.arp_walk, "ARP_WALK"), (a.vib_sf2, "VIB_SF2"), (a.vib_centre, "VIB_CENTRE"), (a.arp_sf2, "ARP_SF2"), (a.arp_sticky, "ARP_STICKY"), (a.fx_late, "FX_LATE"), (a.filt_lo, "FILT_LO"), (a.filt_last, "FILT_LAST"), (a.voices_down, "VOICES_DOWN"),
             (a.calcspeed, "CALCSPEED"), (a.fw_keep, "FW_KEEP"),
             (a.buf_writes, "BUF_WRITES"), (a.buf_up, "BUF_UP"), (a.buf_voice, "BUF_VOICE"),
             (a.mulspeed, "MULSPEED"), (a.ms_sched, "MS_SCHED"), (a.ms_vib, "MS_VIB"), (a.ms_filt, "MS_FILT"),
@@ -1729,7 +1938,7 @@ impl Packed {
         for (on, name) in [
             (a.hr, "HR"), (a.nohr, "NOHR"), (a.legato_ins, "LEGATO_INS"), (!a.cmd_ops.is_empty(), "CMDS"), (a.glide, "GLIDE"),
             (a.tie, "TIE"), (a.accent, "ACCENT"), (a.keyon, "KEYON"), (a.transpose, "TRANSPOSE"),
-            (a.instr_esc, "INSTR_ESC"), (a.cmd_esc, "CMD_ESC"), (a.ins_route, "INS_ROUTE"),
+            (a.instr_esc, "INSTR_ESC"), (a.cmd_esc, "CMD_ESC"), (a.ins_route, "INS_ROUTE"), (a.ins_held, "INS_HELD"),
             (a.swing, "SWING"), (a.filter, "FILTER"), (a.fx_cvib, "FX_CVIB"),
             (a.fx_vib, "FX_VIB"), (a.fx_porta, "FX_PORTA"), (a.arp_tab, "ARP_TAB"),
         ] {
@@ -1887,7 +2096,7 @@ fn opts_out(st: &[u8]) -> bool {
     (0..st.len() / 4).any(|k| st[4 * k] != 0 && st[4 * k] != 0x60 && (st[4 * k + 1] & 0x40) != 0)
 }
 
-fn is_note(b: u8) -> bool {
+pub(crate) fn is_note(b: u8) -> bool {
     (1..=0x5f).contains(&b)
 }
 
@@ -2178,6 +2387,7 @@ pub fn lower_caps(song: &Song, o: &Opts, caps_out: &mut Option<Caps>) -> Result<
     // ...the start point's among them, which `init` runs as a tick would (`Opts::start`)
     let mut played = played_cmds(song);
     played.extend(o.start.iter().map(|x| x.1));
+    played.extend(o.start_needs.iter().filter_map(|h| match h { StartNeed::Cmd(k) => Some(*k), _ => None }));
     let family = o.family;
     let compat_on = o.compat == Compat::On || (o.compat == Compat::Auto && family == Family::Censored);
     let p = &song.params;
@@ -2205,7 +2415,7 @@ pub fn lower_caps(song: &Song, o: &Opts, caps_out: &mut Option<Caps>) -> Result<
             // GoatTracker's relocator packs altplayer for a hard-restart ADSR of $F000 or more
             // (greloc.c:1526), and its normal player below that
             _ if family == Family::Gt && p.hr_adsr >= 0xf000 => 3,
-            _ if family == Family::Sf2 || (family == Family::Gt && p.hr_adsr < 0xf000) => 2,
+            _ if matches!(family, Family::Sf2 | Family::Sw) || (family == Family::Gt && p.hr_adsr < 0xf000) => 2,
             _ => 1,
         },
     };
@@ -2343,6 +2553,28 @@ pub fn lower_caps(song: &Song, o: &Opts, caps_out: &mut Option<Caps>) -> Result<
         }
     }
 
+    // ---- NST: each step's on the voice's lane and then the clip's, as one change to the voice's switches.
+    // A prefix and not a command row, so from here on none is among a step's commands.
+    let mut nst_at: BTreeMap<(usize, u32), nst::Op> = BTreeMap::new();
+    // (the global lane plays on voice 1, first)
+    for (seat, v) in [(3, 0), (0, 0), (1, 1), (2, 2)] {
+        for e in s.automation[seat].iter().filter(|e| e[2] == crate::cmds::NST) {
+            let at = nst_at.entry((v, e[0] as u32 | ((e[1] as u32) << 8))).or_default();
+            *at = at.then(nst::Op::of(e[3], e[4]));
+        }
+    }
+    for v in 0..3 {
+        for e in entries[v].iter_mut() {
+            for (i, k) in e.cl.chunks_exact_mut(3).enumerate().filter(|(_, k)| k[0] == crate::cmds::NST) {
+                let at = nst_at.entry((v, e.t0 + i as u32)).or_default();
+                *at = at.then(nst::Op::of(k[1], k[2]));
+                k.fill(0);
+            }
+        }
+        let end = entries[v].last().map_or(0, |e| e.t0 + (e.st.len() / 4) as u32);
+        nst_at.retain(|at, _| at.0 != v || at.1 < end);
+    }
+
     // ---- the clip-boundary stagger option: where all three voices resolve a sequence boundary
     // on one tick while three notes init, carry the next entry's first event into the outgoing
     // entry on one voice.
@@ -2431,9 +2663,20 @@ pub fn lower_caps(song: &Song, o: &Opts, caps_out: &mut Option<Caps>) -> Result<
         }
     }
     let placed: Vec<u8> = used.iter().copied().collect();
+    // The switches the song sets to what some instrument it plays has not got itself: the rest change
+    // nothing, and go.
+    let nst = {
+        let own: Vec<(bool, bool)> = placed.iter().map(|&i| rec[i as usize * 19 + 15])
+            .map(|f| (p.hard_restart && f & 0x40 == 0, f & crate::song::INSTR_NO_GOFF == 0)).collect();
+        let (hr, goff) = (|want: bool| own.iter().all(|o| o.0 == want), |want: bool| own.iter().all(|o| o.1 == want));
+        let idle = [(hr(true) || !p.hard_restart, nst::HR_ON), (hr(false), nst::HR_OFF), (goff(true), nst::GOFF_ON), (goff(false), nst::GOFF_OFF)]
+            .iter().filter(|x| x.0).fold(0, |m, x| m | x.1);
+        nst::Nst::new(nst_at.values().copied(), o.switched, idle)
+    };
+    nst_at.retain(|_, op| nst.changes(*op));
     // An auditioned instrument is cut as if a note played it, on any voice, since a live note
-    // may land on any.
-    for &i in &o.audition {
+    // may land on any; and one an export's start is on, as if a note before it did.
+    for i in o.audition.iter().copied().chain(o.start_needs.iter().filter_map(|h| match h { StartNeed::Instr(i) => Some(*i), _ => None })) {
         if used.insert(i) {
             voice_of.entry(i).or_default().extend(0..3);
         }
@@ -2466,9 +2709,10 @@ pub fn lower_caps(song: &Song, o: &Opts, caps_out: &mut Option<Caps>) -> Result<
             }
             let generated = g[0] & SWEEP_GEN != 0 && rec[b + 15] & 0x10 != 0
                 && lanes.get(il[i][2] as usize).map_or(false, |l| !l.rows.is_empty());
-            if generated && (g[0] & SWEEP_SEEDFOLD == 0) != (family == Family::Gt) {
+            let runs_on = family.width_runs_on();
+            if generated && (g[0] & SWEEP_SEEDFOLD == 0) != runs_on {
                 return Err(format!("instrument {i:02X}: its pulse sweep was generated for {} seed, and this song's origin plays {} -- turn a sweep knob to regenerate it",
-                                   if family == Family::Gt { "a folded" } else { "an unfolded" }, if family == Family::Gt { "none" } else { "one" }));
+                                   if runs_on { "a folded" } else { "an unfolded" }, if runs_on { "none" } else { "one" }));
             }
         }
     }
@@ -2504,7 +2748,7 @@ pub fn lower_caps(song: &Song, o: &Opts, caps_out: &mut Option<Caps>) -> Result<
     }
     let mut autotick: [HashMap<u32, Vec<(u8, u8, u8)>>; 3] = Default::default();
     for seat in 0..3 {
-        for e in &s.automation[seat] {
+        for e in s.automation[seat].iter().filter(|e| e[2] != crate::cmds::NST) {
             let t = e[0] as u32 | ((e[1] as u32) << 8);
             autotick[seat].entry(t).or_default().push((e[2], e[3], e[4]));
         }
@@ -2513,7 +2757,7 @@ pub fn lower_caps(song: &Song, o: &Opts, caps_out: &mut Option<Caps>) -> Result<
         autotick[v].get(&t).map_or(0, |x| x.len()) + if stepcmd[v].contains(&t) { 1 } else { 0 }
     };
     let mut rerouted = 0usize;
-    for e in &s.automation[3] {
+    for e in s.automation[3].iter().filter(|e| e[2] != crate::cmds::NST) {
         let t = e[0] as u32 | ((e[1] as u32) << 8);
         let ev = (e[2], e[3], e[4]);
         let mut v = 0usize;
@@ -2551,6 +2795,10 @@ pub fn lower_caps(song: &Song, o: &Opts, caps_out: &mut Option<Caps>) -> Result<
     // becomes c_cutstart, with the restarting instrument's Start; `cut_drop` a clip lane's CUTOFF
     // that moved off its voice. `cut_q` is the value a CUTOFF plays at (`Opts::cut_step`).
     let filter_any = filter_law == 2 || filter_law == 3;
+    // The order a frame runs the voices in (`VOICES_DOWN`)
+    let voices_down = family == Family::Sw;
+    let order = if voices_down { [2, 1, 0] } else { [0, 1, 2] };
+    let after = |v: usize, rv: usize| if voices_down { v <= rv } else { v >= rv };
     let cut_q = |v: u8| if o.cut_step > 1 { (((v as u32) + o.cut_step / 2) / o.cut_step * o.cut_step).min(255) as u8 } else { v };
     let mut cut_at: HashMap<(usize, u32), u8> = HashMap::new();
     let mut cut_drop: HashSet<(usize, u32)> = HashSet::new();
@@ -2558,15 +2806,17 @@ pub fn lower_caps(song: &Song, o: &Opts, caps_out: &mut Option<Caps>) -> Result<
     if p.cut_start != 0 && matches!(seed, curve::Seed::Head | curve::Seed::Fold) {
         let armed = |ins: u8| il.get(ins as usize).is_some_and(|x| x[3] != 0)
             && rec.get(ins as usize * 19 + 15).is_some_and(|&f| f & 0x20 != 0);
-        // the frame's last restart at each tick (voices run 0, 1, 2), and its instrument
+        // the frame's last restart at each tick, and its instrument
         let mut last: HashMap<u32, (usize, u8)> = HashMap::new();
         let mut clip_cut: Vec<(usize, u32, u8)> = Vec::new();
-        for v in 0..3 {
+        for v in order {
+            let mut switched = o.switched[v];
             for e in &entries[v] {
                 for i in 0..e.st.len() / 4 {
                     let (nt, fl, ins) = (e.st[4 * i], e.st[4 * i + 1], e.st[4 * i + 2]);
                     let t = e.t0 + i as u32;
-                    if is_note(nt) && fl & 0x90 == 0 && armed(ins) && (filter_any || v == owner) {
+                    switched = nst_at.get(&(v, t)).map_or(switched, |op| op.on(switched));
+                    if is_note(nt) && fl & 0x90 == 0 && switched & nst::CUTOFF == 0 && armed(ins) && (filter_any || v == owner) {
                         last.insert(t, (v, ins));
                     }
                     if e.cl[3 * i] == crate::cmds::CUTOFF {
@@ -2579,7 +2829,7 @@ pub fn lower_caps(song: &Song, o: &Opts, caps_out: &mut Option<Caps>) -> Result<
         let mut cuts: Vec<(usize, u32, u8)> = Vec::new();   // (voice it runs on, tick, value)
         for (v, t, val) in clip_cut {
             let Some(&(rv, _)) = last.get(&t) else { continue };
-            if v >= rv {
+            if after(v, rv) {
                 cuts.push((v, t, val));
             } else if depth(&autotick, &stepcmd, rv, t) < 2 {
                 autotick[rv].entry(t).or_default().push((crate::cmds::CUTOFF, val, 0));
@@ -2596,7 +2846,7 @@ pub fn lower_caps(song: &Song, o: &Opts, caps_out: &mut Option<Caps>) -> Result<
                 let rv = last[&t].0;
                 let evs = autotick[v][&t].clone();
                 for ev in evs.into_iter().filter(|e| e.0 == crate::cmds::CUTOFF) {
-                    if v >= rv {
+                    if after(v, rv) {
                         cuts.push((v, t, ev.1));
                     } else if depth(&autotick, &stepcmd, rv, t) < 2 {
                         let at = autotick[v].get_mut(&t).unwrap();
@@ -2876,14 +3126,14 @@ pub fn lower_caps(song: &Song, o: &Opts, caps_out: &mut Option<Caps>) -> Result<
             pulse_src = place::Src::Lane(il[i][2]);
             let mut rws = rows_of(l);
             let mut rpt = l.repeat as usize;
-            // A GT import's Ramp-first program continues from the voice's width, as GoatTracker's
-            // pulse table does (the width persists): no Set prepended, no seed folded -- either
+            // A GT or SID-Wizard import's Ramp-first program continues from the voice's width, as those
+            // trackers' pulse tables do (the width persists): no Set prepended, no seed folded -- either
             // would restart the width at every note and cost the ramp its first frame.
             // Per emitted row, the authored row it came from -- 1:1 until the seed moves it
             let mut src: Vec<usize> = (0..rws.len()).collect();
             // A generated sweep's seed is already folded into its first step (`Song::sweep_generate`),
             // so it opens with a Set and reaches neither branch below.
-            if matches!(rws[0], Row::Ramp { .. }) && family != Family::Gt {
+            if matches!(rws[0], Row::Ramp { .. }) && !family.width_runs_on() {
                 let pw = s.instr_pw12[i][3] as u32 & 0xfff;
                 if o.pw_seed {
                     let mut r2 = vec![Row::Set(pw)];
@@ -2917,7 +3167,9 @@ pub fn lower_caps(song: &Song, o: &Opts, caps_out: &mut Option<Caps>) -> Result<
         } else if armed_p && plane.map_or(false, |l| !l.data.is_empty()) {
             return Err(format!("instrument {i:02X} has a pulse TABLE lane"));
         }
-        if pcur == 0 && family == Family::Gt && s.instr_pw12[i][3] & 0xfff == 0 {
+        // no program and no width of its own, where the width runs on from note to note
+        let unset = family.width_runs_on() && s.instr_pw12[i][3] & 0xfff == 0;
+        if pcur == 0 && unset && family == Family::Gt {
             // a GT import writes no pulse seed -- PV0 0 under GoatTracker's rules is "not
             // authored", the instrument gets no pulse program at all and the width persists
             // across its notes, which is GoatTracker's rule and what its own export shows.
@@ -2926,7 +3178,9 @@ pub fn lower_caps(song: &Song, o: &Opts, caps_out: &mut Option<Caps>) -> Result<
             // a synthetic one-row pulse Set for an authored PV0 with no pulse lane
             // (PV0 = 0 is an authored width and gets a program too).
             let pw = s.instr_pw12[i][3] as u32 & 0xfff;
-            let (mut body, _, _, _) = if o.pw_seed {
+            // SID-Wizard leaves the width too, but stops the program the voice was on as the instrument is
+            // selected (player.asm TABLRST): one that holds.
+            let (mut body, _, _, _) = if o.pw_seed && !unset {
                 pulse_synth += 1;
                 encode_curve(&[Row::Set(pw)], 0, true)?
             } else {
@@ -3060,6 +3314,7 @@ pub fn lower_caps(song: &Song, o: &Opts, caps_out: &mut Option<Caps>) -> Result<
         };
         places.push(place::RecPlace {
             instr: key.ins,
+            ovr: key.ovr.clone(),
             wave: place::wave_prog(&pw.rows, base, lane_at(il[i][0]), lane_at(il[i][1]), il[i][0], il[i][1])?,
             pulse: place::prog(&pplace, pulse_src),
             vib: vplace,
@@ -3140,6 +3395,10 @@ pub fn lower_caps(song: &Song, o: &Opts, caps_out: &mut Option<Caps>) -> Result<
         // the lanes' rates are bound with the multispeed's axes, below
         rc: None,
         rprof: None,
+        cls: nst.forces().then(|| order.iter().map(|&n| {
+            let f = rec[recs[n].ins as usize * 19 + 15];
+            (if legato(&recs[n]) { nst::GOFF_OFF } else { 0 }) | if !p.hard_restart || f & 0x40 != 0 { nst::HR_OFF } else { 0 }
+        }).collect()),
     };
     cols = cols2;
     places = order.iter().map(|&old| places[old].clone()).collect();
@@ -3217,7 +3476,7 @@ pub fn lower_caps(song: &Song, o: &Opts, caps_out: &mut Option<Caps>) -> Result<
         let (tab, n) = swing_table(speed, word);
         tick_lens.extend(tab[..n].iter().map(|&t| t as u32 + 1));
     }
-    let lmin = *tick_lens.iter().min().unwrap();
+    let lmin = tick_lens.iter().copied().chain(o.shortest_tick).min().unwrap();
     // A one-frame tick has no valid gatetimer: g <= tick - 1 leaves g = 0, which is the tick frame
     // itself. Its table entry is 0.
     if let Some((sp, w, k)) = pairs.iter().find_map(|&(sp, w)| {
@@ -3253,10 +3512,14 @@ pub fn lower_caps(song: &Song, o: &Opts, caps_out: &mut Option<Caps>) -> Result<
         fuse_tick = Some(tick_lens[0]);
     }
     // Pulse on fetch frame and Effects on tick 0: 1 skip, 2 run, 0 the origin's default --
-    // SidFactory2's driver runs both, GoatTracker's relocator skips both unless a GTUltra
-    // song turned its pulse or realtime optimization off. Low rastertime unbinds a run.
-    let pulse_run = match p.pulse_fetch { 1 => false, 2 => true, _ => family == Family::Sf2 } && !o.low_raster;
-    let fx_run = match p.fx_tick0 { 1 => false, 2 => true, _ => family == Family::Sf2 } && !o.low_raster;
+    // SidFactory2's driver and SID-Wizard's players run both, GoatTracker's relocator skips both
+    // unless a GTUltra song turned its pulse or realtime optimization off. Low rastertime unbinds a run.
+    let every_frame = matches!(family, Family::Sf2 | Family::Sw);
+    let pulse_run = match p.pulse_fetch { 1 => false, 2 => true, _ => every_frame } && !o.low_raster;
+    let fx_run = match p.fx_tick0 { 1 => false, 2 => true, _ => every_frame } && !o.low_raster;
+    // What the window does to the voice: stopped, running, or running with the pulse held
+    let window = hr_window_of(p.hr_window, family);
+    let pulse_held = window == HrWindow::PulseHeld && !o.low_raster;
     let ftab_words: Vec<u32> = freq_lo.iter().zip(freq_hi.iter()).map(|(&l, &h)| ((h as u32) << 8) | l as u32).collect();
     // ---- CMD_BND: every pitch-bend line's rate and end, per placement (bend.rs). The tick lengths
     // are the song's own swing table's; a TEMPO or SWING command moves when a line arrives, never
@@ -3271,17 +3534,39 @@ pub fn lower_caps(song: &Song, o: &Opts, caps_out: &mut Option<Caps>) -> Result<
     let late = family == Family::Sf2 && !compat_on && !o.low_raster;
     // Bend lines: 1 = straight in pitch, on every line the pitch code path can hold; Layered
     // pitch: every line rides on top, on CMD_BENDL, which has no pitch code path yet
-    let (lines, bend_spans) = bend::lower(&mut entries, &ftab_words, note_top as usize, &|t| swtab[t as usize % swn] as u32 + 1,
-                                          fx_run || compat_on, late, o.bend_probe, o.bend_frames.as_deref(),
-                                          p.bend_rule == 1 && p.pitch_layer == 0, p.pitch_layer == 1)?;
+    let (lines, bend_spans) = match &o.bend_lines {
+        Some(lines) => (bend::Lines::clone(lines), Vec::new()),
+        None => bend::lower(&entries, &ftab_words, note_top as usize, &|t| swtab[t as usize % swn] as u32 + 1,
+                            fx_run || compat_on, late, o.bend_probe, o.bend_frames.as_deref(),
+                            p.bend_rule == 1 && p.pitch_layer == 0, p.pitch_layer == 1)?,
+    };
+    // A stored breakpoint that starts no line comes off its step.
+    for (v, es) in entries.iter_mut().enumerate() {
+        for e in es {
+            for i in 0..e.cl.len() / 3 {
+                if e.cl[3 * i] == crate::cmds::BND && !lines.contains_key(&(v, e.t0 + i as u32)) {
+                    e.cl[3 * i..3 * i + 3].fill(0);
+                }
+            }
+        }
+    }
     let rec_in_order: Vec<&RecKey> = order.iter().map(|&j| &recs[j]).collect();
     cols.gt = rec_in_order.iter().map(|k| if k.gv != 0 { (k.gv as u32).min(lmin - 1) as u8 } else { g as u8 }).collect();
     cols.gt = vec![0; cols.gt.len()];   // --gvoice: the voice default decides
     // an authored (or GT-imported) gatetimer is never overridden, clamped to the shortest tick
+    // ...and SID-Wizard's is its own notes', 1 or the voice's: the column is read for the note that is coming
+    let own = lead_is_the_coming_notes(family);
     for (n, k) in rec_in_order.iter().enumerate() {
         let a = s.instr_gt[k.ins as usize];
-        if a != 0 { cols.gt[n] = (a as u32).min(lmin - 1) as u8; }
+        if own {
+            cols.gt[n] = (a == 1 && g >= 2) as u8;
+        } else if a != 0 {
+            cols.gt[n] = (a as u32).min(lmin - 1) as u8;
+        }
     }
+    let goff_late = own && cols.gt.contains(&1);
+    // a window that parks stops nothing until it does
+    let legato_stop = own && window != HrWindow::Stopped && (firstlegato < recs.len() || nst.used & nst::GOFF_OFF != 0);
     // the instrument's "routes the filter" flag (record byte 15 bit 7 = SF2's flag $20) rides in
     // bit 7 of the gatetimer column; the note init maintains the sticky routing nibble from it
     // (INS_ROUTE, the driver's $11b7-$11cc) -- no command, no step, no lag
@@ -3293,29 +3578,14 @@ pub fn lower_caps(song: &Song, o: &Opts, caps_out: &mut Option<Caps>) -> Result<
     // through the next note's gate-off window -- driver 11's one exception to the hold ($1183 ->
     // $139c). It rides in bit 6 of the gatetimer column, set only where the code path is bound:
     // the player masks that bit only under it
-    let arp_walk = family == Family::Sf2 && p.hr_window != 0 && !o.low_raster
-        && rec_in_order.iter().any(|k| rec[k.ins as usize * 19 + 15] & 0x04 != 0);
+    let arp_walk = pulse_held && rec_in_order.iter().any(|k| rec[k.ins as usize * 19 + 15] & 0x04 != 0);
     if arp_walk {
         for (n, k) in rec_in_order.iter().enumerate() {
             if rec[k.ins as usize * 19 + 15] & 0x04 != 0 { cols.gt[n] |= 0x40; }
         }
     }
-    // GOFF_LATE: record byte 15 bit 3 rides in the gatetimer column's bit 6, the same slot ARP_WALK
-    // uses -- and they can never collide, because ARP_WALK needs `p.hr_window != 0` while the park
-    // this defers only exists at `hr_window == 0` (`hr_park`). The axis is refused unless the lead is
-    // uniform (the player tests one per-song immediate, not a per-voice byte) and at least 2 (at a
-    // lead of 1 the deferred frame would be the tick itself, i.e. the new note's own trigger).
-    let goff_want = rec_in_order.iter().any(|k| rec[k.ins as usize * 19 + 15] & 0x08 != 0);
-    let goff_uniform = cols.gt.iter().all(|&v| v & 0x3f == cols.gt.first().map_or(0, |f| f & 0x3f));
-    let goff_late = goff_want && !arp_walk && p.hr_window == 0 && g >= 2 && goff_uniform;
-    if goff_late {
-        for (n, k) in rec_in_order.iter().enumerate() {
-            if rec[k.ins as usize * 19 + 15] & 0x08 != 0 { cols.gt[n] |= 0x40; }
-        }
-    }
-    let goff_frame = if goff_late { (g - 1) as u8 } else { 0 };
-
     let g_voice: [u8; 3] = if o.gstagger { std::array::from_fn(|v| (2 + v as u32).min(lmin - 1) as u8) } else { [g as u8; 3] };
+    let start_lead = o.start_lead.unwrap_or_else(|| start_lead(*g_voice.iter().max().unwrap(), p.tempo_calls(), None));
     // NDL: the frames a late note may take. Its init must land before the next event's fetch on the
     // shortest tick the song can have, under the longest gatetimer a record or a voice carries (`ndl_room`).
     let g_max = cols.gt.iter().map(|&x| (x & 0x3f) as u32).chain(g_voice.iter().map(|&x| x as u32)).max().unwrap_or(g);
@@ -3470,9 +3740,10 @@ pub fn lower_caps(song: &Song, o: &Opts, caps_out: &mut Option<Caps>) -> Result<
             let (body, lo, st0, spd) = arp_body(l)?;
             let abase = arp_pool.place(&body, Some(body.len() - 1));
             let acur = abase + st0;
-            if !cmd_curve.iter().any(|(k, p)| *k == place::Kind::Arp && p.base == acur as u16) {
+            let src = place::Src::Lane(lane as u16);
+            if !cmd_curve.iter().any(|(k, p)| *k == place::Kind::Arp && p.base == acur as u16 && p.src == src) {
                 cmd_curve.push((place::Kind::Arp, arp_prog(abase, body.len(), lo, acur, spd,
-                                arp_first_frames(spd, arp_short), place::Src::Lane(lane as u16))));
+                                arp_first_frames(spd, arp_short), src)));
             }
             (acur, spd)
         } else {
@@ -3510,6 +3781,55 @@ pub fn lower_caps(song: &Song, o: &Opts, caps_out: &mut Option<Caps>) -> Result<
         cmd_rows.push(key);
         cmd_index.insert(key, cmd_rows.len());
         Ok(Some(cmd_rows.len()))
+    };
+    // A pitch bend's line, as the row that starts it.
+    let line_row = |cmd_rows: &mut Vec<CmdRow>, cmd_index: &mut HashMap<CmdRow, usize>, spd_l: &mut Vec<u8>, spd_r: &mut Vec<u8>,
+                    spd_at: &mut HashMap<(u8, u8), usize>, tgt_at: &mut HashMap<(u8, u8), usize>,
+                    bnp: &mut Vec<[u16; 3]>, bnp_at: &mut HashMap<[u16; 3], usize>,
+                    bnl: &mut Vec<[u32; 3]>, bnl_at: &mut HashMap<[u32; 3], usize>, line: bend::Line| -> Result<usize, String> {
+        let key = match line {
+            bend::Line::Bend { rate, freq } => CmdRow {
+                op: 24,
+                p1: spd_index(spd_l, spd_r, spd_at, ((rate >> 8) as u8, rate as u8)) as u32,
+                p2: spd_index(spd_l, spd_r, tgt_at, ((freq >> 8) as u8, freq as u8)) as u32,
+            },
+            bend::Line::Porta { up, rate } => CmdRow {
+                op: 16,
+                p1: if up { 2 } else { 6 },
+                p2: spd_index(spd_l, spd_r, spd_at, ((rate >> 8) as u8, rate as u8)) as u32,
+            },
+            bend::Line::Stop => CmdRow { op: 20, p1: 0, p2: 0 },
+            bend::Line::Pitch { up, step, k, freq, calls } => CmdRow {
+                op: if up { 25 } else { 26 },
+                p1: *bnp_at.entry([step, k, freq]).or_insert_with(|| {
+                    bnp.push([step, k, freq]);
+                    bnp.len()
+                }) as u32,
+                p2: calls as u32,
+            },
+            bend::Line::Layered { rate, off, calls } => {
+                let r = [rate as u32 & 0xff_ffff, off as u32, calls as u32];
+                CmdRow {
+                    op: 27,
+                    p1: *bnl_at.entry(r).or_insert_with(|| {
+                        bnl.push(r);
+                        bnl.len()
+                    }) as u32,
+                    p2: 0,
+                }
+            }
+        };
+        if bnp.len() > CAP_BEND_RECS || bnl.len() > CAP_BEND_RECS {
+            // a command's byte names a record
+            return Err(format!("the song's pitch bends make {} different lines, and a song holds {CAP_BEND_RECS} at most: \
+                                remove some, or make more of them alike.", bnp.len().max(bnl.len())));
+        }
+        if let Some(&r) = cmd_index.get(&key) {
+            return Ok(r);
+        }
+        cmd_rows.push(key);
+        cmd_index.insert(key, cmd_rows.len());
+        Ok(cmd_rows.len())
     };
 
     // ---- bake the streams
@@ -3554,6 +3874,7 @@ pub fn lower_caps(song: &Song, o: &Opts, caps_out: &mut Option<Caps>) -> Result<
         ln <= 255
     };
     let mut fused_log: Vec<String> = Vec::new();
+    let mut fused_slides: HashMap<(usize, u32), fuse::Fused> = HashMap::new();
     let mut fused_any = 0usize;
     if o.freq_gen && p.freq_table != 0 {
         // FREQ_GEN against `params.freq_table`
@@ -3620,7 +3941,8 @@ pub fn lower_caps(song: &Song, o: &Opts, caps_out: &mut Option<Caps>) -> Result<
                 }
                 let mut a: Vec<(u8, u8, u8)> = autotick[v].get(&(t0 + i as u32)).cloned().unwrap_or_default();
                 let mut j = i + 1;
-                while j < nsteps && st[4 * j] == 0 && (cl[3 * j] == 0 || moved(j)) && st[4 * j + 1] & 0x80 == 0 && !autotick[v].contains_key(&(t0 + j as u32)) {
+                while j < nsteps && st[4 * j] == 0 && (cl[3 * j] == 0 || moved(j)) && st[4 * j + 1] & 0x80 == 0
+                    && !autotick[v].contains_key(&(t0 + j as u32)) && !nst_at.contains_key(&(v, t0 + j as u32)) {
                     // (a hold step flagged $80 is a key-on: its own event)
                     j += 1;
                 }
@@ -3646,7 +3968,10 @@ pub fn lower_caps(song: &Song, o: &Opts, caps_out: &mut Option<Caps>) -> Result<
                             }
                             let prev_note = sim.v_note;
                             sim.glide(frame, snote, ins, rate as u32);
-                            let res = sim.fused_curve(frame, 4000);
+                            let own = sim.fused_curve(frame, 4000);
+                            let whole = o.fused_slides.as_ref().and_then(|f| f.get(&(v, t0 + i as u32)));
+                            let res = whole.cloned().unwrap_or(own);
+                            fused_slides.insert((v, t0 + i as u32), res.clone());
                             let mut why: Option<String> = None;
                             let mut body_len = 0usize;
                             let mut finfo: Option<fuse::FusedInfo> = None;
@@ -3693,6 +4018,7 @@ pub fn lower_caps(song: &Song, o: &Opts, caps_out: &mut Option<Caps>) -> Result<
                                     ));
                                 }
                                 Some(w) => {
+                                    fused_slides.insert((v, t0 + i as u32), None);
                                     sim.commit_chain(snote);
                                     fused_log.push(format!(
                                         "SPILLED v{} tick {:5} frame {:5}  {:>3} -> {:<3} rate {:3}  -- {} (the chain, fx 3)",
@@ -3722,6 +4048,9 @@ pub fn lower_caps(song: &Song, o: &Opts, caps_out: &mut Option<Caps>) -> Result<
                 }
                 let mut rows: Vec<usize> = Vec::new();
                 let at = t0 + i as u32;
+                // NST's prefix: after the instrument and a late note's `$b7 nn`, whose late fetch is the one that
+                // steps on to it, and ahead of the glide, accent and key-on, which no prefix follows
+                let switches = nst_at.get(&(v, at)).map_or(Vec::new(), |op| nst.prefix(*op));
                 // ARP's form: does this event init a note (no tie, no glide), and whose record
                 let init = is_note(nt) && fl & 0x90 == 0;
                 let note_rec = if init { Some(match &fk { Some(k) => dense[k], None => dense[&variant[&(ins, v)]] }) } else { None };
@@ -3751,51 +4080,7 @@ pub fn lower_caps(song: &Song, o: &Opts, caps_out: &mut Option<Caps>) -> Result<
                     arp_rec = note_rec;
                 }
                 if let Some(&line) = lines.get(&(v, t0 + i as u32)) {
-                    let key = match line {
-                        bend::Line::Bend { rate, freq } => CmdRow {
-                            op: 24,
-                            p1: spd_index(&mut spd_l, &mut spd_r, &mut spd_at, ((rate >> 8) as u8, rate as u8)) as u32,
-                            p2: spd_index(&mut spd_l, &mut spd_r, &mut tgt_at, ((freq >> 8) as u8, freq as u8)) as u32,
-                        },
-                        bend::Line::Porta { up, rate } => CmdRow {
-                            op: 16,
-                            p1: if up { 2 } else { 6 },
-                            p2: spd_index(&mut spd_l, &mut spd_r, &mut spd_at, ((rate >> 8) as u8, rate as u8)) as u32,
-                        },
-                        bend::Line::Stop => CmdRow { op: 20, p1: 0, p2: 0 },
-                        bend::Line::Pitch { up, step, k, freq, calls } => CmdRow {
-                            op: if up { 25 } else { 26 },
-                            p1: *bnp_at.entry([step, k, freq]).or_insert_with(|| {
-                                bnp.push([step, k, freq]);
-                                bnp.len()
-                            }) as u32,
-                            p2: calls as u32,
-                        },
-                        bend::Line::Layered { rate, off, calls } => {
-                            let r = [rate as u32 & 0xff_ffff, off as u32, calls as u32];
-                            CmdRow {
-                                op: 27,
-                                p1: *bnl_at.entry(r).or_insert_with(|| {
-                                    bnl.push(r);
-                                    bnl.len()
-                                }) as u32,
-                                p2: 0,
-                            }
-                        }
-                    };
-                    if bnp.len() > CAP_BEND_RECS || bnl.len() > CAP_BEND_RECS {
-                        // a command's byte names a record
-                        return Err(format!("the song's pitch bends make {} different lines, and a song holds {CAP_BEND_RECS} at most: \
-                                            remove some, or make more of them alike.", bnp.len().max(bnl.len())));
-                    }
-                    rows.push(match cmd_index.get(&key) {
-                        Some(&r) => r,
-                        None => {
-                            cmd_rows.push(key);
-                            cmd_index.insert(key, cmd_rows.len());
-                            cmd_rows.len()
-                        }
-                    });
+                    rows.push(line_row(&mut cmd_rows, &mut cmd_index, &mut spd_l, &mut spd_r, &mut spd_at, &mut tgt_at, &mut bnp, &mut bnp_at, &mut bnl, &mut bnl_at, line)?);
                     use_row(&mut cmd_uses, *rows.last().unwrap(), CapUse { voice: v as u8, tick: at, clip: clip_at(v, at), cmd: None, auto: false });
                     if rows.len() > 2 {
                         return Err(format!("a pitch bend's line starts{}, where the voice already has two commands, and a voice plays \
@@ -3843,7 +4128,12 @@ pub fn lower_caps(song: &Song, o: &Opts, caps_out: &mut Option<Caps>) -> Result<
                             None => dense[&variant[&(ins, v)]],
                         };
                         if Some(di) != last_ins {
-                            if di < 16 {
+                            let held = last_ins.is_none() && ins_route && recs.len() <= 128 && o.held.contains(&(v as u8, at));
+                            if held {
+                                pre.extend([0xb0, di as u8 | 0x80]);
+                                bump(&mut counts, "instr_esc", 1);
+                                bump(&mut counts, "ins_held", 1);
+                            } else if di < 16 {
                                 pre.push(0xa0 + di as u8);
                             } else {
                                 pre.push(0xb0);
@@ -3865,13 +4155,6 @@ pub fn lower_caps(song: &Song, o: &Opts, caps_out: &mut Option<Caps>) -> Result<
                                                     leave room for {}: put the note {} its step.", frames(late as u32), frames(lmin),
                                                    frames(g_max as u32), frames(ndl_room), if ndl_room == 0 { "on" } else { "nearer" },
                                                    here = place()));
-                            }
-                            // GOFF_LATE
-                            if goff_late {
-                                let who = rec_in_order.iter().find(|k| rec[k.ins as usize * 19 + 15] & 0x08 != 0)
-                                    .map_or(String::new(), |k| format!(", as instrument {:02X}'s does", k.ins));
-                                return Err(format!("a late note can't share a song with an instrument whose gate goes off late{who}: put \
-                                                    the note{here} on its step.", here = place()));
                             }
                             // its slides are simulated from the notes' on-time frames
                             if glide_fused {
@@ -3895,6 +4178,7 @@ pub fn lower_caps(song: &Song, o: &Opts, caps_out: &mut Option<Caps>) -> Result<
                             pre.push(late);
                             bump(&mut counts, "ndl", 1);
                         }
+                        pre.extend(&switches);
                         if (fl & 0x81) == 0x81 {
                             // A tie that also raises the gate ($01 on a tie step): SidFactory2's
                             // tie to a different note. `$b4` goes before the `$9x`, and the decoder takes
@@ -3949,8 +4233,12 @@ pub fn lower_caps(song: &Song, o: &Opts, caps_out: &mut Option<Caps>) -> Result<
                         }
                         term = term_note;
                     } else if first && nt == 0x60 {
+                        pre.extend(&switches);
                         term = 0x7f;
                     } else {
+                        if first {
+                            pre.extend(&switches);
+                        }
                         if first && nt == 0 && fl & 0x80 != 0 {
                             // a hold step flagged $80 is GT's `+++` key-on -- the $b4 prefix, the
                             // gate rises on the fetch frame (the KEYON code path)
@@ -4102,6 +4390,35 @@ pub fn lower_caps(song: &Song, o: &Opts, caps_out: &mut Option<Caps>) -> Result<
             start_len = r.p2 as usize;
         }
         start_rows.extend([7 * v, row as u8]);
+    }
+    // ...and what the song is in the middle of there that nothing above has (`Opts::start_needs`): a row
+    // each that no voice runs, and one `init` runs last for the cutoff program's page
+    for &h in &o.start_needs {
+        let key = match h {
+            StartNeed::Instr(_) => continue,
+            StartNeed::Cmd(k) if k[0] == crate::cmds::ARP => {
+                arp_row(&mut cmd_rows, &mut cmd_index, &mut arp_pool, &mut cmd_curve, k[1], k[1] != 0, None)?;
+                continue;
+            }
+            StartNeed::Cmd(k) => {
+                cmd_row(&mut cmd_rows, &mut cmd_index, &mut vib_pool, &mut swing_tabs, &mut swing_at, &mut spd_l, &mut spd_r, &mut spd_at, &mut pulse_pool, &mut filt_pool, &mut filt_pool2, &rp_base, &mut notes, &mut cmd_curve, k[0], k[1], k[2])?;
+                continue;
+            }
+            StartNeed::Line(l) => {
+                line_row(&mut cmd_rows, &mut cmd_index, &mut spd_l, &mut spd_r, &mut spd_at, &mut tgt_at, &mut bnp, &mut bnp_at, &mut bnl, &mut bnl_at, l)?;
+                continue;
+            }
+            StartNeed::Slide(fx, rate) => CmdRow { op: 16, p1: fx as u32, p2: spd_index(&mut spd_l, &mut spd_r, &mut spd_at, rate) as u32 },
+            StartNeed::CutStart => CmdRow { op: 32, p1: 0, p2: 0 },
+            StartNeed::Page(p) => CmdRow { op: 19, p1: 0, p2: p as u32 },
+        };
+        let row = *cmd_index.entry(key).or_insert_with(|| {
+            cmd_rows.push(key);
+            cmd_rows.len()
+        });
+        if key.op == 19 {
+            start_rows.extend([0, row as u8]);
+        }
     }
     let start_phase = (o.swung % start_len.max(1) as u32) as u8;
     let cmd_cap = if o.cmd_esc { CAP_CMD_ESC } else { CAP_CMD };
@@ -4339,7 +4656,7 @@ pub fn lower_caps(song: &Song, o: &Opts, caps_out: &mut Option<Caps>) -> Result<
     let distinct_ticks: Vec<u32> = tick_lens.iter().copied().collect::<BTreeSet<_>>().into_iter().collect();
     let _ = writeln!(r, "  tick lengths {} -> g {}, per-voice g {} ({}) (gvoice: one record per instrument, OWNER compare)",
                      pylist(&distinct_ticks), g, pylist(&g_voice), if o.gstagger { "the 2/3/4 stagger, --gstagger" } else { "flat, the default" });
-    let hr_park = p.hr_window == 0;
+    let hr_park = window == HrWindow::Stopped;
     let _ = writeln!(r, "  axes: HR_{}, accent {} prefixes, {} clips baked at a nonzero transpose ({} placements hold a $40 step), armed pulse {} / cutoff {} of {} records",
                      if hr_park { "PARK" } else { "RUN" }, cnt("accent"), cnt("baked_clip"), cnt("optout_clip"),
                      cols.pulse.iter().filter(|&&x| x != 0).count(), cols.filt.iter().filter(|&&x| x != 0).count(), cols.ad.len());
@@ -4349,7 +4666,7 @@ pub fn lower_caps(song: &Song, o: &Opts, caps_out: &mut Option<Caps>) -> Result<
         CutoffSeed::Hold => "hold".to_string(),
         CutoffSeed::None => "none".to_string(),
         CutoffSeed::Auto => if p.cutoff_seed == 4 { "none (the song's setting)".to_string() } else if p.cutoff_seed == 3 { "hold (the song's setting)".to_string() } else if p.cutoff_seed == 2 { "fold (the song's setting)".to_string() } else if p.cutoff_seed == 1 { "head (the song's setting)".to_string() }
-                            else if family == Family::Gt { "none (GoatTracker's form: row 0 on the seize frame from the running cutoff)".to_string() } else { "head (FV0's own row on the seize frame)".to_string() },
+                            else if matches!(family, Family::Gt | Family::Sw) { "none (GoatTracker's form: row 0 on the seize frame from the running cutoff)".to_string() } else { "head (FV0's own row on the seize frame)".to_string() },
     };
     let _ = writeln!(r, "  rules {}: compat axes (VIB_OFFSET + RT_SKIP 0, ramp curves from the second sample) {}, SID write order {}, CMD_FILTER (sticky routing) {}, cutoff seed {}",
                      family.name(), if compat_on { "ON" } else { "off" }, ["", "Cadaver", "ADSR_SF2", "GATE_FIRST"][write_order as usize], if filter_axis { "ON" } else { "off" }, seed_name);
@@ -4393,7 +4710,8 @@ pub fn lower_caps(song: &Song, o: &Opts, caps_out: &mut Option<Caps>) -> Result<
             },
         };
         want && !o.low_raster
-            && (cols.filt.iter().any(|&x| x != 0) || cmd_rows.iter().any(|r| r.op == 19))
+            && (cols.filt.iter().any(|&x| x != 0) || cmd_rows.iter().any(|r| r.op == 19)
+                || o.filt_after && (ins_route || cmd_rows.iter().any(|r| matches!(r.op, 2 | 3 | 12 | 21 | 32))))
     };
     let fx_vib =vib_sf2 || cols.fx.iter().any(|&x| x == 1 || x == 4) || cmd_rows.iter().any(|r| r.op == 23);
     // Vibrato centring: 1 off, 2 on, 0 the origin's default -- off for a
@@ -4448,23 +4766,26 @@ pub fn lower_caps(song: &Song, o: &Opts, caps_out: &mut Option<Caps>) -> Result<
         cols.rc = Some(ms.rec.clone());
     }
     let axes = Axes3 {
-        hr_park, goff_late, ndl: cnt("ndl") > 0, wave_acc, wave_acc_row: acc_row, compat: compat_on, adsr_sf2: adsr_on, gate_first, cmd2: chained != 0, cmd_filter: filter_axis,
+        hr_park, goff_late, legato_stop, ndl: cnt("ndl") > 0, wave_acc, wave_acc_row: acc_row, compat: compat_on, adsr_sf2: adsr_on, gate_first, cmd2: chained != 0, cmd_filter: filter_axis,
         glide_fused: fused_any != 0, glide_fused2: vib_pool2.len() > 0, filt_pages: filt_pool2.len() > 0, glide_default: !glide_default.is_empty(),
         filter_any: filter_law == 2 || filter_law == 3,
-        // Low rastertime unbinds these eight together and nothing else. Each is a rule this
+        // Low rastertime unbinds these together and nothing else. Each is a rule this
         // player keeps in order to sound like the tracker the song came from, and each costs
         // cycles; a composer who needs the raster back gives up the fidelity they buy. The code
         // paths bound by the song's own data are deliberately not here.
         filt_row_routing: filter_law == 3 && !o.low_raster,
-        pulse_skip_tick: family == Family::Gt && !compat_on && !o.low_raster && !pulse_run,
+        pulse_skip_tick: matches!(family, Family::Gt | Family::Sw) && !compat_on && !o.low_raster && !pulse_run,
         pulse_skip_seq: o.low_raster && !compat_on,
         fx_on_fetch: family == Family::Gt && !compat_on && !o.low_raster,
         gate_tick: family == Family::Sf2 && !o.low_raster,
-        hr_pulse_hold: family == Family::Sf2 && p.hr_window != 0 && !o.low_raster,
+        gate_on_tick: family == Family::Sw && !o.low_raster,
+        note_late: family == Family::Sw && !compat_on && !o.low_raster && (cnt("tie") > 0 || o.live_tie || cnt("glide") > 0),
+        hr_pulse_hold: pulse_held,
         pulse_on_fetch: pulse_run,
         // the block has nothing to run after the calls unless the song has a filter program
         filt_last,
-        nohr_pulse_hold: family == Family::Sf2 && p.hr_window != 0 && !o.low_raster && (firstnohr < cols.ad.len() || arp_walk),
+        voices_down,
+        nohr_pulse_hold: pulse_held && (firstnohr < cols.ad.len() || arp_walk || nst.used & nst::HR_OFF != 0),
         arp_walk,
         vib_sf2,
         vib_centre,
@@ -4474,7 +4795,8 @@ pub fn lower_caps(song: &Song, o: &Opts, caps_out: &mut Option<Caps>) -> Result<
         // a commanded Vibrato (op 23) waits the frame as a slide (op 16) does: both were CMD_FX rows
         fx_late: family == Family::Sf2 && !compat_on && !o.low_raster && cmd_rows.iter().any(|r| r.op == 16 || r.op == 23),
         filt_lo,
-        hr: firstnohr > 0,
+        // (a switch can turn it on for an instrument without, and a re-attack where it waits on one)
+        hr: firstnohr > 0 || nst.used & nst::HR_ON != 0 || cols.cls.iter().flatten().any(|c| c & nst::HR_OFF == 0),
         nohr: firstnohr < firstlegato,
         legato_ins: firstlegato < cols.ad.len(),
         cmd_ops: {
@@ -4490,6 +4812,7 @@ pub fn lower_caps(song: &Song, o: &Opts, caps_out: &mut Option<Caps>) -> Result<
         instr_esc: cnt("instr_esc") > 0,
         cmd_esc: cnt("cmd_esc") > 0,
         ins_route,
+        ins_held: cnt("ins_held") > 0,
         swing: base_len > 1 || cmd_rows.iter().any(|r| r.op == 1 || r.op == 6),
         filter: filter_on,
         fx_cvib,
@@ -4508,6 +4831,7 @@ pub fn lower_caps(song: &Song, o: &Opts, caps_out: &mut Option<Caps>) -> Result<
         ms_class,
         ms_lanes: ms_lanes_on,
     };
+    let (gate_rule, tie_rule) = ((axes.gate_tick, axes.gate_on_tick), axes.note_late);
     // fx 8/9 assemble only beside GT's instrument vibrato on the fetch-frame order
     // (player3.s's CMD_VSKIP condition), so a vibrato skip anywhere else would dispatch past fxtbl
     if cmd_rows.iter().any(|r| r.op == 22)
@@ -4533,7 +4857,7 @@ pub fn lower_caps(song: &Song, o: &Opts, caps_out: &mut Option<Caps>) -> Result<
     let bend_rows = (cmd_rows.iter().filter(|r| r.op == 25 || r.op == 26).count(), cmd_rows.iter().filter(|r| r.op == 24).count(),
                      cmd_rows.iter().filter(|r| r.op == 27).count());
     Ok(Packed {
-        goff_frame,
+        nst,
         acc_row: if acc_row { (plain_len + 1) as u8 } else { 0 },
         song_name: o.song_name.clone(),
         blob_addr: o.blob_addr,
@@ -4592,7 +4916,7 @@ pub fn lower_caps(song: &Song, o: &Opts, caps_out: &mut Option<Caps>) -> Result<
         report: r,
         settings: {
             let mut t = String::new();
-            let _ = writeln!(t, "origin {} ({})", p.origin, match p.origin { 1 => "CensorEd", 2 => "GoatTracker", 3 => "SID Factory II", 4 => "SID-Wizard", 5 => "SIDbase", _ => "unset: the presence rule" });
+            let _ = writeln!(t, "origin {} ({})", p.origin, match p.origin { 1 => "CensorEd", 2 => "GoatTracker", 3 => "SID Factory II", 5 => "SIDbase", 6 => "SID-Wizard", _ => "unset: the presence rule" });
             let _ = writeln!(t, "rules {}", family.name());
             if mulspeed {
                 let _ = writeln!(t, "multispeed {ms_calls} -> Instruments: the voices at {}x, {}x and {}x, the frame's first call the song's (MULSPEED){}{}{}{}",
@@ -4608,7 +4932,19 @@ pub fn lower_caps(song: &Song, o: &Opts, caps_out: &mut Option<Caps>) -> Result<
             let _ = writeln!(t, "filter_law {} -> {}", p.filter_law, match filter_law { 2 => "any voice seizes (FILTER_ANY)", 3 => "GT: any voice seizes, the program's routing on its SETF rows (FILTER_ANY + FILT_ROW_ROUTING)", _ => "owner seize, sticky routing" });
             let _ = writeln!(t, "freq_table {} -> {}{}", p.freq_table, if p.freq_table == 1 { "SidFactory2 driver 11's table" } else { "GoatTracker's static table" },
                              if p.tuning != 0 { format!(", every note moved {:+} cents (tuning)", p.tuning) } else { String::new() });
-            let _ = writeln!(t, "gate_tick {} -> {}", if family == Family::Sf2 { 1 } else { 0 }, if family == Family::Sf2 { "SidFactory2's rule: a gate-off and a key-on land on the tick frame (GATE_TICK)" } else { "the fetch frame (GT's gatetimer)" });
+            let _ = writeln!(t, "hr_window {} -> {}", p.hr_window, match window {
+                HrWindow::Stopped => "stopped: control $08 and every program (HR_PARK)",
+                HrWindow::PulseHeld if pulse_held => "running, the pulse held for the note (HR_PULSE_HOLD)",
+                _ => "running: the gate off alone",
+            });
+            let _ = writeln!(t, "gate_tick {} -> {}", u8::from(gate_rule.0 || gate_rule.1), match gate_rule {
+                (true, _) => "SidFactory2's rule: a gate-off and a key-on land on the frame after the tick (GATE_TICK)",
+                (_, true) => "SID-Wizard's rule: a gate-off and a key-on land on the tick frame (GATE_ON_TICK)",
+                _ => "the fetch frame (GT's gatetimer)",
+            });
+            if tie_rule {
+                let _ = writeln!(t, "note_late 1 -> SID-Wizard's rule: a tie's or a slide's tick steps no program, the new pitch a frame later (NOTE_LATE)");
+            }
             let _ = writeln!(t, "cutoff_seed {} -> {}", p.cutoff_seed, if cutoff_hold { "hold (SF2's frame: nothing on the seize frame)" } else if cutoff_none { "none (no head row: row 0 on the seize frame)" } else if cutoff_fold { "fold" } else { "head" });
             let _ = writeln!(t, "cutoff_bits {} -> {}", p.cutoff_bits, if filt_lo {
                 "11: a filter curve's fraction reaches $d415 (FILT_LO)"
@@ -4681,10 +5017,16 @@ pub fn lower_caps(song: &Song, o: &Opts, caps_out: &mut Option<Caps>) -> Result<
         placed,
         caps,
         bend_spans,
+        bend_lines: lines,
+        fused_slides,
         live_rows,
         live_arp,
         start_rows,
         start_phase,
+        start_state: o.start_state.clone(),
+        start_lead,
+        start_held: o.start_held,
+        shortest_tick: lmin,
         ndl_room,
         cut_wraps,
     })

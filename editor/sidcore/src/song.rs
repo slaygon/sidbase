@@ -14,7 +14,7 @@ const BAR_LENGTHS: [usize; 8] = [0x0c, 0x18, 0x24, 0x30, 0x3c, 0x48, 0x54, 0x60]
 
 // The (engine orderlist entry, step) a tick lands on in a voice's lowered entries: the
 // entry whose accumulated span contains the tick, else the last entry's last step. All
-// entries are <=255 steps (clips capped, gaps split), so the step fits a byte.
+// entries are <=255 steps (clips and gaps split), so the step fits a byte.
 // (entry index, tick within it). The tick is u16, not u8, so this path widens with the
 // hybrid encoding, which has no 255-step clip cap: truncating here would land a seek on the
 // wrong tick of a long clip, and do it silently.
@@ -88,6 +88,13 @@ pub struct ExportCut {
     pub start: Vec<(u8, [u8; 3])>,
     /// ...and the ticks the swing has run since it last began (`pack3::Opts::swung`)
     pub swung: u32,
+    /// the stretches of the song it plays one after the other, each as (from, to, the cut's tick it
+    /// begins on)
+    pub stretches: Vec<(u32, u32, u32)>,
+    /// the notes a cut comes between and their instrument's last one (`pack3::Opts::held`)
+    pub held: Vec<(u8, u32)>,
+    /// what each voice's Note start switches are set to at the start (`pack3::Opts::switched`)
+    pub switched: [u8; 3],
 }
 
 // A pattern carries no note events if every step's note byte is 0 (all holds). These
@@ -242,12 +249,14 @@ pub struct Params {
     // release 0 is what matters. Exposed for experimentation.
     #[serde(default = "hr_adsr_default")]
     pub hr_adsr: u16,
-    // Hard-restart window style. 0 = HR_PARK: the window parks
+    // Hard-restart window style (`pack3::hr_window_of`). 0 = HR_PARK: the window parks
     // the voice on control $08 and freezes its whole program for two frames. 1 = HR_RUN: the
     // gate is masked off and the program keeps walking, as SF2's driver does -- which keeps the
     // global cutoff sweep ($d416/$d417/$d418, published from the filter voice) moving through
-    // the window and leaves a real waveform selected at the gate frame. Defaulted to 0, so a
-    // song saved without the field is unchanged.
+    // the window and leaves a real waveform selected at the gate frame -- with the pulse held
+    // (HR_PULSE_HOLD) for an origin whose player holds it, SidFactory2's and SID-Wizard's. 2 = the
+    // pulse held and 3 = the pulse running, under any origin. Defaulted to 0, so a song saved
+    // without the field is unchanged.
     #[serde(default)]
     pub hr_window: u8,
     // ADSR write order. 0 = cadaver's "never induce delaybug"
@@ -266,8 +275,8 @@ pub struct Params {
     #[serde(default)]
     pub write_order: u8,
     // pulse_fetch / fx_tick0: the Pulse on fetch frame and Effects on tick 0
-    // settings, each 1 = skip, 2 = run, 0 = the origin's default -- run for
-    // SidFactory2's driver, skip for GoatTracker's relocator (-O1 / -R1), whose GTUltra songs can
+    // settings, each 1 = skip, 2 = run, 0 = the origin's default -- run for SidFactory2's driver
+    // and SID-Wizard's players, skip for GoatTracker's relocator (-O1 / -R1), whose GTUltra songs can
     // turn either optimization off in their $1f block. Low rastertime unbinds a run.
     #[serde(default)]
     pub pulse_fetch: u8,
@@ -280,8 +289,8 @@ pub struct Params {
     #[serde(default)]
     pub arp_lane: u8,
     // vib_centre: the Vibrato centring setting, 1 = off,
-    // 2 = on, 0 = the origin's default -- off for a GoatTracker import, whose odd vibrato legs swing
-    // one step low, on for every other song (SidFactory2's take a half step first). `VIB_CENTRE`.
+    // 2 = on, 0 = the origin's default -- off for a GoatTracker or a SID-Wizard import, whose odd vibrato
+    // legs swing one step low, on for every other song (SidFactory2's take a half step first). `VIB_CENTRE`.
     #[serde(default)]
     pub vib_centre: u8,
     // arp_first: the 1st Frame Arp setting, 1 = the arpeggio's first step as long as every other,
@@ -296,7 +305,7 @@ pub struct Params {
     #[serde(default)]
     pub arp_sticky: u8,
     // cutoff_bits: the Cutoff curves setting, 1 = 8 bits,
-    // 2 = 11 bits, 0 = the origin's default -- 11 for SIDbase and SidFactory2, 8 for every other
+    // 2 = 11 bits, 0 = the origin's default -- 11 for SIDbase, SidFactory2 and SID-Wizard, 8 for every other
     // (`pack3::cutoff_bits_for`). At 11 a filter curve's fraction reaches $d415's three low bits;
     // a table and a sweep carry none, so they stay 8 bits either way. `FILT_LO`.
     #[serde(default)]
@@ -396,7 +405,8 @@ pub struct Params {
     /// Low rastertime: some rules buy fidelity against the source player with cycles, and this
     /// switches the ones that are a choice off together -- `PULSE_SKIP_TICK` and `FX_ON_FETCH`
     /// (GoatTracker's), `GATE_TICK`, `PULSE_ON_FETCH`, `HR_PULSE_HOLD`, `NOHR_PULSE_HOLD` and
-    /// `RT_SKIP 0` (SidFactory2's), and `FILT_ROW_ROUTING` (the routing half of filter rule 3).
+    /// `RT_SKIP 0` (SidFactory2's), `GATE_ON_TICK` and `NOTE_LATE` (SID-Wizard's, with the last four), and
+    /// `FILT_ROW_ROUTING` (the routing half of filter rule 3).
     /// Not in it, and the distinction is the whole point: `CALCSPEED`, `INS_ROUTE`, `CMD_ESC` and
     /// `FW_KEEP` are bound by what the song's own data needs, so
     /// switching them off would change what the song can say rather than what it costs.
@@ -487,11 +497,15 @@ pub const ORIGIN_UNSET: u8 = 0;
 pub const ORIGIN_NATIVE: u8 = 1;
 pub const ORIGIN_GT: u8 = 2;
 pub const ORIGIN_SF2: u8 = 3;
-pub const ORIGIN_SW: u8 = 4;
+/// SID-Wizard's number while it had CensorEd's rules: a file saved with it loads as a CensorEd song with
+/// the one thing it had of its own, no head row on its cutoff programs, and so plays as it did.
+const ORIGIN_SW_AS_CENSORED: u8 = 4;
 /// A song made in SIDbase itself (File > New). It plays by GoatTracker's rules,
 /// per-program filter routing among them, so a filter program routes the voices its
 /// toggles name. ORIGIN_NATIVE stays the CensorEd songs' own.
 pub const ORIGIN_SIDBASE: u8 = 5;
+/// SID-Wizard's, by its own rules (`pack3::Family::Sw`).
+pub const ORIGIN_SW: u8 = 6;
 
 /// A filter control entry's low pass bit (`Lane::ctl`: (resonance << 4) | pass band, the bands as
 /// $d418 bits 4-6): what a new filter program and a newly armed control start on.
@@ -2888,6 +2902,12 @@ impl Song {
         if legacy_pool {
             song.bake_legacy_arp_fixed();
         }
+        if song.params.origin == ORIGIN_SW_AS_CENSORED {
+            song.params.origin = ORIGIN_NATIVE;
+            if song.params.cutoff_seed == 0 {
+                song.params.cutoff_seed = 4;
+            }
+        }
         // before anything below reads a command by its number
         song.upgrade_commands(version);
         if version < 4 && song.params.origin == ORIGIN_SIDBASE && song.params.arp_lane == 0 && song.holds_arps() {
@@ -3145,12 +3165,15 @@ impl Song {
     ///
     /// Filter voice 1 states what 0 already meant (`pack3`: the owner is `max(1) - 1`): the
     /// Settings field's range starts at 1 and would write the 0 over on its first draw, recording
-    /// an undo step nobody made. Last clip wins is a new song's alone.
+    /// an undo step nobody made. Last clip wins is a new song's alone, and so is the HR window
+    /// Running, the programs walking on through it as GoatTracker's do (1, the origin's own: what
+    /// the Settings row writes for Running here).
     pub fn new_project() -> Song {
         let mut s = Self::new_empty();
         s.params.origin = ORIGIN_SIDBASE;
         s.params.filter_voice = 1;
         s.params.last_clip_wins = true;
+        s.params.hr_window = 1;
         s.seed_init_sound(0);
         s
     }
@@ -3160,16 +3183,15 @@ impl Song {
     /// it is made and is one control away from anything else:
     ///
     /// - AD $00, SR $F8: a held key is a tone, the release a short tail;
-    /// - a waveform program of a `$41` first frame and one walked `$41` step, the loop on the step,
-    ///   first frame Shared: the matrix draws the first frame as a narrow column apart and the step
-    ///   beside it, Pulse and Gate lit in both, and a step added is only ever a step. One `$41`
-    ///   cell looping on itself would draw as two identical columns, and the first -- the one a
-    ///   click lands on -- is the first frame alone, 20 ms of the note, so a waveform picked there
-    ///   seems to change nothing. Drawn narrow and apart, the first frame says what it is, and a
-    ///   new instrument starts in the shape "+" makes of that one cell. Both shapes export the same
-    ///   image byte for byte. `$41` straight rather than the common `$09`-then-`$41` idiom: the
-    ///   hard-restart window already puts the test bit on the frames before the note, and the idiom
-    ///   is First frame -> Own and a click in the column that brings;
+    /// - a waveform program of a `$41` first cell and one walked `$41` step, the loop on the step,
+    ///   under a first frame of its own, `$09`: the test bit with the gate, so every note starts its
+    ///   oscillator from the top, which the hard-restart window does only where it is Stopped. Own
+    ///   rather than the program's first cell, so a "-" that leaves the program one cell leaves the
+    ///   `$41` that sounds. The matrix draws the first frame as a narrow column apart, Test and Gate
+    ///   lit, and the step beside it, Pulse and Gate, and a step added is only ever a step. One cell
+    ///   looping on itself would draw as two columns, the first -- the one a click lands on -- the
+    ///   first frame alone, 20 ms of the note: a new instrument starts in the shape "+" makes of
+    ///   that one cell;
     /// - pulse Start $800 -- a pulse at width 0 is silent, and with no pulse lane the packer lowers
     ///   the Start to a one-row Set -- inside a $200..$E00 range with the rate at 0, so the Pulse
     ///   panel reads a square and its Rate knob is the one turn to a PWM sweep.
@@ -3199,6 +3221,7 @@ impl Song {
         self.set_lane_loop(i, 1, 0, 0, 0);
         // grown, the one cell splits into the first frame and a step, as "+" splits it
         self.resize_lane(i, 1, 2);
+        self.instr_fw[i] = 0x09;
     }
 
     // Stored steps in a pool pattern (4 bytes/step) -- the full length, inactive tail
@@ -3424,6 +3447,8 @@ impl Song {
             // The song's first vibrato curve. A song with none has nothing for one to enter, and is
             // offered none (`cmd_unavailable`).
             cmds::VIBRATO => self.vbc_curve().map_or((0, 0), |li| (li, 0)),
+            // The pulse curve running on: with no switch set, a new one would do nothing.
+            cmds::NST => (cmds::NST_PULSE, 0),
             // The song's first arpeggio, so a new ARP is heard; with none, the empty ARP.
             cmds::ARP => self.arp_programs().iter().find_map(|(lanes, _)| lanes.iter().find(|&&l| l <= 255))
                 .map_or((0, 0), |&li| (li as u8, 0)),
@@ -4041,7 +4066,7 @@ impl Song {
         self.instr_rates[i] = d.rates;
         self.instr_drum[i] = d.drum;
         self.instr_lanes[i] = refs;
-        let (compat, gt) = (crate::pack3::compat_for_song(self), crate::pack3::gt_family_for_song(self));
+        let (compat, gt) = (crate::pack3::compat_for_song(self), crate::pack3::width_runs_on_for_song(self));
         self.regen_instr(i, compat, gt);
         if d.rates != [0; 5] {
             self.rates_take_instruments();
@@ -4939,10 +4964,10 @@ impl Song {
     /// does.
     ///
     /// The pulse sweep is bound the same way, to whether its start is folded into the first step
-    /// (every origin but GoatTracker's); the cutoff sweep's rows depend on no origin.
+    /// (every origin but GoatTracker's and SID-Wizard's); the cutoff sweep's rows depend on no origin.
     pub fn regen_bindings(&mut self) -> usize {
         let centred = crate::pack3::vib_centre_for_song(self);
-        let gt = crate::pack3::gt_family_for_song(self);
+        let gt = crate::pack3::width_runs_on_for_song(self);
         (0..NUM_INSTRUMENTS).map(|i| self.regen_instr(i, centred, gt)).sum()
     }
 
@@ -5826,7 +5851,7 @@ impl Song {
     // placements are never disturbed; a prepend forks too (it renumbers steps).
     pub fn resize_clip(&mut self, v: usize, index: usize, new_start: u32, new_len: u32) {
         if v >= 3 || index >= self.arrangement[v].len() { return; }
-        let new_len = new_len.clamp(1, 255);
+        let new_len = new_len.max(1);
         let (old_start, offset) = {
             let c = &self.arrangement[v][index];
             (c.start, c.offset)
@@ -5876,13 +5901,12 @@ impl Song {
     // (4 bytes/step) and/or `cmds` (3 bytes/step) carry the clipboard lanes; an empty vec
     // means that lane is skipped. The clip's played length is left unchanged (Cubase
     // behavior): rows past the played window land in the inactive tail, growing the stored
-    // pattern (fork-if-shared) when needed. Steps are capped at 255 (the packed step count is a
-    // byte).
+    // pattern (fork-if-shared) when needed.
     pub fn paste_pattern(&mut self, v: usize, index: usize, start: usize, notes: Vec<u8>, cmds: Vec<u8>) {
         if v >= 3 || index >= self.arrangement[v].len() { return; }
         let nrows = (notes.len() / 4).max(cmds.len() / 3);
-        if nrows == 0 || start >= 255 { return; }
-        let end = (start + nrows).min(255);              // stored steps needed (byte cap)
+        if nrows == 0 { return; }
+        let end = start + nrows;                          // stored steps needed
         let full = self.clip_len(self.arrangement[v][index].seq) as usize;
         let seq = if end > full {
             // pin the played length first so a whole-pattern (sentinel) clip does not
@@ -5976,7 +6000,7 @@ impl Song {
     // placeholder to fill in later. New pattern appended; transpose 0, no name.
     pub fn add_clip(&mut self, v: usize, start: u32, len: u32) {
         if v >= 3 { return; }
-        let len = len.clamp(1, 255) as usize;
+        let len = len.max(1) as usize;
         let seq = self.pool.len() as u8;
         self.pool.push(vec![0u8; len * 4]);
         self.cmds.push(vec![0u8; len * 3]);
@@ -6299,41 +6323,37 @@ impl Song {
             }).collect();
         }
         let (start, swung) = self.in_force_at(a);
-        Some(ExportCut { song: s, song_loop: (back, end), start, swung })
+        let held = stretches.iter().flat_map(|&(f, t, at)| {
+            self.held_at(&[a, r]).into_iter().filter(move |x| f <= x.1 && x.1 < t).map(move |(v, n)| (v, at + n - f))
+        }).collect();
+        Some(ExportCut { song: s, song_loop: (back, end), start, swung, stretches, held, switched: self.switched_at(a) })
+    }
+
+    /// The notes that play with the instrument of the note before them in their clip where one of the ticks
+    /// `at` comes between the two, as (voice, tick).
+    pub fn held_at(&self, at: &[u32]) -> Vec<(u8, u32)> {
+        let mut out = Vec::new();
+        for v in 0..3 {
+            for g in self.segments(v) {
+                let Some(st) = self.arrangement[v].get(g.clip).and_then(|c| self.pool.get(c.seq as usize)) else { continue };
+                // (tick, instrument) of the segment's notes
+                let notes: Vec<(u32, u8)> = (0..g.len)
+                    .filter_map(|i| st.get(4 * (g.offset + i) as usize..).and_then(|s| s.get(..4)).map(|s| (g.start + i, s)))
+                    .filter(|(_, s)| crate::pack3::is_note(s[0])).map(|(t, s)| (t, s[2])).collect();
+                out.extend(notes.windows(2).filter(|w| w[0].1 == w[1].1 && at.iter().any(|&c| w[0].0 < c && c <= w[1].0)).map(|w| (v as u8, w[1].0)));
+            }
+        }
+        out
     }
 
     /// What the song's sticky commands have in force at `tick`, as the editor's seek replays them
     /// (`edpack3`'s `replay_walk`): the last of each kind before it on each voice, in the order they
     /// played -- the tempo and the swing, the volume, the filter, its cutoff and the filter program a
     /// re-point starts, a voice's filter routing and, under Sticky ARP, its selected arpeggio -- and
-    /// the ticks the swing has run since it last began. The global lane's command goes on voice 1,
-    /// and fires first, as the packer places it.
+    /// the ticks the swing has run since it last began.
     pub fn in_force_at(&self, tick: u32) -> (Vec<(u8, [u8; 3])>, u32) {
         use crate::cmds as c;
-        let sticky = |k: &[u8; 3]| matches!(k[0], c::TEMPO | c::VOLUME | c::FILTER | c::SWING | c::CUTOFF | c::FROUTE)
-            || (k[0] == c::RPT && k[1] == 3) || (k[0] == c::ARP && self.params.arp_sticky != 0);
-        // (tick, voice, its order within the tick, the command)
-        let mut evs: Vec<(u32, u8, u8, [u8; 3])> = Vec::new();
-        for v in 0..3 {
-            for g in self.segments(v) {
-                let Some(cl) = self.arrangement[v].get(g.clip).and_then(|k| self.cmds.get(k.seq as usize)) else { continue };
-                for i in 0..g.len.min(tick.saturating_sub(g.start)) {
-                    let o = 3 * (g.offset + i) as usize;
-                    if let Some(k) = cl.get(o..o + 3).map(|k| [k[0], k[1], k[2]]).filter(|k| sticky(k)) {
-                        evs.push((g.start + i, v as u8, 1, k));
-                    }
-                }
-            }
-        }
-        for (seat, list) in self.automation.iter().enumerate() {
-            for e in list {
-                let (t, k) = (u16::from_le_bytes([e[0], e[1]]) as u32, [e[2], e[3], e[4]]);
-                if t < tick && sticky(&k) {
-                    evs.push(if seat == 3 { (t, 0, 0, k) } else { (t, seat as u8, 2, k) });
-                }
-            }
-        }
-        evs.sort_by_key(|e| (e.0, e.1, e.2));
+        let evs = self.commands_before(tick, |k| matches!(k[0], c::TEMPO | c::VOLUME | c::SWING) || (k[0] == c::ARP && self.params.arp_sticky != 0));
         let swung = tick - evs.iter().filter(|e| e.3[0] == c::SWING).map(|e| e.0).last().unwrap_or(0);
         let key = |e: &(u32, u8, u8, [u8; 3])| (e.1, e.3[0]);
         let last = evs.iter().enumerate()
@@ -6341,6 +6361,42 @@ impl Song {
             .map(|(_, e)| (e.1, e.3))
             .collect();
         (last, swung)
+    }
+
+    /// What each voice's Note start switches are set to at `tick` (`pack3::nst`), played to it from the top.
+    pub fn switched_at(&self, tick: u32) -> [u8; 3] {
+        self.commands_before(tick, |k| k[0] == crate::cmds::NST).iter().fold([0; 3], |mut s, e| {
+            s[e.1 as usize] = crate::pack3::nst::Op::of(e.3[1], e.3[2]).on(s[e.1 as usize]);
+            s
+        })
+    }
+
+    // The commands `want` takes that play before `tick`, in the order they play, as (tick, voice, its
+    // order within the tick, the command): a step's on an automation lane before its clip's, and the
+    // global lane's on voice 1, ahead of both, as the packer places them.
+    fn commands_before(&self, tick: u32, want: impl Fn(&[u8; 3]) -> bool) -> Vec<(u32, u8, u8, [u8; 3])> {
+        let mut evs: Vec<(u32, u8, u8, [u8; 3])> = Vec::new();
+        for v in 0..3 {
+            for g in self.segments(v) {
+                let Some(cl) = self.arrangement[v].get(g.clip).and_then(|k| self.cmds.get(k.seq as usize)) else { continue };
+                for i in 0..g.len.min(tick.saturating_sub(g.start)) {
+                    let o = 3 * (g.offset + i) as usize;
+                    if let Some(k) = cl.get(o..o + 3).map(|k| [k[0], k[1], k[2]]).filter(|k| want(k)) {
+                        evs.push((g.start + i, v as u8, 2, k));
+                    }
+                }
+            }
+        }
+        for (seat, list) in self.automation.iter().enumerate() {
+            for e in list {
+                let (t, k) = (u16::from_le_bytes([e[0], e[1]]) as u32, [e[2], e[3], e[4]]);
+                if t < tick && want(&k) {
+                    evs.push(if seat == 3 { (t, 0, 0, k) } else { (t, seat as u8, 1, k) });
+                }
+            }
+        }
+        evs.sort_by_key(|e| (e.0, e.1, e.2));
+        evs
     }
 
     // Lower the positioned arrangement into the gapless engine orderlists. Pure (no
@@ -6362,8 +6418,8 @@ impl Song {
 
     /// The pulse sweep's rows for `instr`'s knobs, or None when the rate is 0 and there is no
     /// sweep. With `seed_fold` the start is folded into the first step exactly as the packer folds
-    /// it for a generated curve (`seed_first_step`), which every origin but GoatTracker plays: a
-    /// `Set` at the first stepped value, then the rest of the ramp.
+    /// it for a generated curve (`seed_first_step`), which every origin but GoatTracker and SID-Wizard
+    /// plays: a `Set` at the first stepped value, then the rest of the ramp.
     fn pulse_sweep_rows(&self, instr: usize, seed_fold: bool) -> Result<Option<(Vec<CurveRow>, usize)>, String> {
         let [pmin, pmax, prate, pv0] = self.instr_pw12[instr].map(|v| v & 0xfff);
         if prate == 0 {
@@ -6431,8 +6487,8 @@ impl Song {
 
     /// Write instrument `instr`'s pulse (`slot` 2) or cutoff (3) curve from its sweep knobs and arm
     /// the slot, or disarm it when the knobs make no sweep. `gt` is whether the song packs under
-    /// GoatTracker's rules (`pack3::gt_family_for_song`), which decides the pulse seed fold and is
-    /// recorded in `SWEEP_SEEDFOLD`. The mode bit is not consulted -- the caller decides that a
+    /// GoatTracker's rule for the width a note starts on (`pack3::width_runs_on_for_song`), which decides
+    /// the pulse seed fold and is recorded in `SWEEP_SEEDFOLD`. The mode bit is not consulted -- the caller decides that a
     /// knob changed. Nothing is written when the knobs make a curve too long to hold.
     pub fn sweep_generate(&mut self, instr: usize, slot: usize, gt: bool) -> Result<(), String> {
         if instr >= NUM_INSTRUMENTS || !matches!(slot, 2 | 3) {
@@ -6486,7 +6542,7 @@ impl Song {
         if src == 0 {
             self.instr_sweepgen[instr][fi] |= SWEEP_GEN;
             if slot == 2 {
-                let gt = crate::pack3::gt_family_for_song(self);
+                let gt = crate::pack3::width_runs_on_for_song(self);
                 let f = &mut self.instr_sweepgen[instr][0];
                 *f = (*f & !SWEEP_SEEDFOLD) | if gt { 0 } else { SWEEP_SEEDFOLD };
             }
@@ -6535,7 +6591,7 @@ impl Song {
         }
         let fi = if slot == 2 { 0 } else { 4 };
         self.instr_sweepgen[instr][fi] |= SWEEP_GEN;
-        let res = self.sweep_generate(instr, slot, crate::pack3::gt_family_for_song(self));
+        let res = self.sweep_generate(instr, slot, crate::pack3::width_runs_on_for_song(self));
         if res.is_err() {
             self.instr_pw12[instr] = was.0;
             self.instr_sweepgen[instr] = was.1;
@@ -6557,7 +6613,7 @@ impl Song {
     /// sweeps armed. A sweep whose curve cannot be held keeps the mode bit with nothing armed,
     /// which the packer refuses by name rather than a load quietly dropping it.
     pub fn promote_sweeps(&mut self) -> usize {
-        let gt = crate::pack3::gt_family_for_song(self);
+        let gt = crate::pack3::width_runs_on_for_song(self);
         let mut moved = 0;
         for i in 0..NUM_INSTRUMENTS {
             let b = i * 19;

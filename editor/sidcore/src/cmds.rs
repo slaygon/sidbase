@@ -48,14 +48,48 @@ pub const BND: u8 = 15;
 // sounding note's, the next note starting from its instrument; under Sticky ARP
 // (`params.arp_sticky`) the voice's until the next ARP.
 pub const ARP: u8 = 16;
+// What a voice's notes do as they start, from this step until its next NST: four switches, a bit each of
+// both operands. p1 the switches the command sets, p2 the ones it turns on, so a bit in p1 alone is a
+// switch off; one in p2 alone gives the switch back to each instrument, and one in neither is left as it
+// is. On the step of a note it is that note's already.
+pub const NST: u8 = 17;
+/// NST's switches: the pulse curve starts over, the filter program does, the hard restart, the re-attack.
+pub const NST_PULSE: u8 = 1;
+pub const NST_CUTOFF: u8 = 2;
+pub const NST_HR: u8 = 4;
+pub const NST_REATTACK: u8 = 8;
+
+/// What an NST does with one of its switches, where it does not leave it as it is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Switch {
+    On,
+    Off,
+    /// each instrument's own again
+    Own,
+}
+
+pub fn nst_switch((p1, p2): (u8, u8), switch: u8) -> Option<Switch> {
+    match (p1 & switch != 0, p2 & switch != 0) {
+        (false, false) => None,
+        (true, true) => Some(Switch::On),
+        (true, false) => Some(Switch::Off),
+        (false, true) => Some(Switch::Own),
+    }
+}
+
+/// The operands `nst_switch` reads as `to`, the other switches as they were.
+pub fn nst_with((p1, p2): (u8, u8), switch: u8, to: Option<Switch>) -> (u8, u8) {
+    let bit = |p: u8, on: bool| if on { p | switch } else { p & !switch };
+    (bit(p1, matches!(to, Some(Switch::On | Switch::Off))), bit(p2, matches!(to, Some(Switch::On | Switch::Own))))
+}
 
 // 3-letter mnemonics for the editors, indexed by opcode. "CTO" not "CUT", which reads as a note
 // cut. FLT is the filter value (resonance + routing); FLV, the voice the filter follows, is the
 // song's setting and the track headers' tag, not a command. VIB is the Vibrato and VBC the
 // Vibrato curve.
-pub const NAMES: [&str; 17] =
+pub const NAMES: [&str; 18] =
     ["---", "TMP", "VOL", "FLT", "MRK", "SWG", "ADS", "CTO", "VBC", "AD.", "SR.", "FX.", "RPT", "FRT",
-     "VIB", "BND", "ARP"];
+     "VIB", "BND", "ARP", "NST"];
 
 pub fn name(ctype: u8) -> &'static str {
     NAMES.get(ctype as usize).copied().unwrap_or("???")
@@ -110,7 +144,7 @@ pub fn global_lane(ctype: u8) -> bool {
 // filt_val[filter_v], but only seat 3 sets H_HR_FLAGS bit 2, so a voice-seat cutoff does not set
 // up the instrument's filter release. The editor warns about this where it is authored.
 pub fn voice_lane(ctype: u8) -> bool {
-    matches!(ctype, MARK | ADSR | AD | SR | CUTOFF | FX | RPT | VIBSET | ARP)
+    matches!(ctype, MARK | ADSR | AD | SR | CUTOFF | FX | RPT | VIBSET | ARP | NST)
 }
 
 // What the seat's "add a sub-lane" picker offers, and what the packer accepts. One function so
@@ -168,6 +202,7 @@ pub fn params(ctype: u8) -> &'static [&'static str] {
         VIBSET => &["rate", "depth"],
         BND => &["semitones", "fine"],
         ARP => &["arpeggio"],
+        NST => &["switches", "on"],
         FROUTE => &["routing mask"],
         AD => &["AD"],
         SR => &["SR"],
@@ -202,6 +237,7 @@ pub fn param_range(ctype: u8, which: usize) -> (u8, u8) {
         (FX, 0) => (0, 3),        // 0 back to the instrument's own, 1 up, 2 down, 3 toneporta
         (RPT, 0) => (1, 3),       // which program: 1 wave, 2 pulse, 3 filter (0 is refused)
         (FROUTE, 0) => (0, 15),   // the routing nibble alone; `cmd_row` masks off the rest
+        (NST, 0 | 1) => (0, 15),  // four switches
         // Everything else is the whole byte. The rest of the narrow ones cannot be stated here:
         // CMD_FX's speed index, CMD_RPT's lane and CMD_VIBRATO's curve/row name rows of the
         // song's own tables, and CMD_VIBSET's p1 is a leg packed beside a flag -- the song
@@ -212,9 +248,9 @@ pub fn param_range(ctype: u8, which: usize) -> (u8, u8) {
 
 // Whether an operand is nibbles the chip takes as they stand -- an envelope's two pairs, the filter's
 // resonance beside its routing bits, the volume, a filter route's mask -- and so is shown in hex,
-// one digit a nibble, as the SID's registers are written.
+// one digit a nibble, as the SID's registers are written. And NST's, four switches to a digit.
 pub fn hex_operand(ctype: u8, which: usize) -> bool {
-    matches!((ctype, which), (ADSR, 0 | 1) | (AD | SR | FILTER | VOLUME | FROUTE, 0))
+    matches!((ctype, which), (ADSR | NST, 0 | 1) | (AD | SR | FILTER | VOLUME | FROUTE, 0))
 }
 
 // The sub-lane's own name. Longer than the 3-letter mnemonic because a lane header has the room
@@ -233,6 +269,7 @@ pub fn label(ctype: u8) -> &'static str {
         VIBSET => "Vibrato",
         BND => "Pitch bend",
         ARP => "Arpeggio",
+        NST => "Note start",
         FX => "Effect",
         RPT => "Re-point",
         FROUTE => "Filter route",

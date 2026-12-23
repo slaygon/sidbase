@@ -99,7 +99,7 @@ pub fn step_key(step: &[u8], cmd: &[u8]) -> [u8; 5] {
 /// The run's ceiling: 20 minutes of a single-speed song.
 const CAP_FRAMES: usize = 60_000;
 
-/// A pass of an inited machine over the song, frame by frame up to tick `end` or the song's wrap:
+/// A pass of an inited machine over the song, frame by frame from its first tick up to tick `end` or the song's wrap:
 /// each frame's tick, and each voice's frequency (`v_freqlo/hi`) and effect slot (`v_fx`). `None`
 /// for an image with no effect code. Shared by the drawing here and `pack3::image`'s measure of
 /// the bend lines, so the two read the player the same way.
@@ -121,6 +121,7 @@ impl Pass {
     fn run_until(m: &mut Preview, end: u32, env: bool, stop: &AtomicBool) -> Option<Pass> {
         let (fx_at, lo_at, hi_at) = (m.img.sym("v_fx")?, m.img.sym("v_freqlo")?, m.img.sym("v_freqhi")?);
         let mut p = Pass { tick_of: Vec::new(), freq: Vec::new(), slot: Vec::new(), env: Vec::new() };
+        m.to_tick();
         while p.tick_of.len() < CAP_FRAMES && !stop.load(Ordering::Relaxed) {
             m.play_frame();
             let t = m.tick().saturating_sub(1);

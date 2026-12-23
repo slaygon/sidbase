@@ -170,6 +170,23 @@ impl Prog {
         Some(before + if left == 0 || n == 0 { 0 } else { n - left })
     }
 
+    /// Where in `to`, this program as another image packs it, a walker on `cur` goes on. The two are the
+    /// same bytes but for where they sit, unless an edit has changed the program itself: then the same
+    /// authored row, as far into the bytes it takes, and the program's start where that row is gone.
+    pub fn carry(&self, to: &Prog, cur: u8) -> u8 {
+        let off = (cur as u16).saturating_sub(self.base);
+        if self.len == to.len {
+            return (to.base + off) as u8;
+        }
+        let at = || {
+            let s = self.step(cur)?;
+            let t = to.steps.iter().find(|t| !t.rows.is_empty() && t.rows.first() == s.rows.first())?;
+            let k = s.subs.iter().rposition(|&(o, _)| o <= off).unwrap_or(0);
+            Some(t.subs.get(k).or(t.subs.last()).map_or(t.off, |x| x.0))
+        };
+        (to.base + at().unwrap_or(0)) as u8
+    }
+
     /// The authored row `cur` names and how many frames into that row the walker is, from the
     /// cursor and `left` as `frames_into` takes them. Where a step crosses authored rows -- a
     /// cutoff table lane's run of steps with one slope, which the encoder emits as one Ramp --
@@ -253,6 +270,17 @@ impl WaveProg {
         self.steps.get((ptr as u16 - self.base) as usize)
     }
 
+    /// `Prog::carry` for the merged table, whose rows are a pair of authored ones.
+    pub fn carry(&self, to: &WaveProg, ptr: u8) -> u8 {
+        let off = (ptr as u16).saturating_sub(self.base);
+        if self.len == to.len {
+            return (to.base + off) as u8;
+        }
+        let first = |(p, w): &(Step, Step)| (p.rows.first().copied(), w.rows.first().copied());
+        let at = self.step(ptr).and_then(|s| to.steps.iter().position(|t| first(t) == first(s)));
+        (to.base + at.unwrap_or(0) as u16) as u8
+    }
+
     /// The authored pitch row this merged row's note column came from -- its last frame's, not
     /// the one the cursor is standing on.
     pub fn note_row(&self, ptr: u8) -> Option<u16> {
@@ -267,6 +295,8 @@ pub struct RecPlace {
     /// the song's instrument this record was cut from (a record is an instrument, possibly a
     /// folded variant of one -- `records.txt`'s second column)
     pub instr: u8,
+    /// what a command folded into it gives in place of the instrument's own; None on the instrument's record
+    pub(crate) ovr: Option<super::Ovr>,
     pub wave: WaveProg,
     pub pulse: Prog,
     /// the vibrato curve, `fx = 5` only: fx 1/4/7 put the Vibrato's rate in `v_param` and fx 2/3/6 a
@@ -332,22 +362,30 @@ impl PlaceMap {
     /// rows and only the lane slot can differ -- the first is returned and the rest are the same
     /// program by construction.
     pub fn owner(&self, kind: Kind, rec: usize, cur: u8, page: u8) -> Option<(Owner, &Prog)> {
-        if cur == 0 {
-            return None;
-        }
-        if let Some(p) = self.of(kind, rec).filter(|p| p.holds_on(cur, page)) {
-            return Some((Owner::Sounding, p));
-        }
-        if let Some((i, p)) = self.recs.iter().enumerate()
-            .map(|(i, r)| (i, match kind { Kind::Pulse => &r.pulse, Kind::Vib => &r.vib,
-                                           Kind::Filt => &r.filt, Kind::Arp => &r.arp }))
-            .find(|(_, p)| p.holds_on(cur, page))
-        {
-            return Some((Owner::Record(i), p));
-        }
-        self.cmd_curve.iter().enumerate()
-            .find(|(_, (k, p))| *k == kind && p.holds_on(cur, page))
-            .map(|(i, (_, p))| (Owner::Command(i), p))
+        self.holding(kind, rec, cur, page).next()
+    }
+
+    /// `owner`, then the rest: every program of these bytes, in the same order.
+    fn holding(&self, kind: Kind, rec: usize, cur: u8, page: u8) -> impl Iterator<Item = (Owner, &Prog)> {
+        let own = self.of(kind, rec).map(|p| (Owner::Sounding, p));
+        let recs = (0..self.recs.len()).filter_map(move |i| Some((Owner::Record(i), self.of(kind, i)?)));
+        let cmds = self.cmd_curve.iter().enumerate().filter(move |(_, (k, _))| *k == kind).map(|(i, (_, p))| (Owner::Command(i), p));
+        own.into_iter().chain(recs).chain(cmds).filter(move |(_, p)| cur != 0 && p.holds_on(cur, page))
+    }
+
+    /// The program `cur` is in and the same one in `new`, another image's map, where it has one: made of the
+    /// same lane. Two lanes alike share their bytes and their place, and either will do. `rec` is the
+    /// sounding record here, and `now` there.
+    pub fn both<'a>(&'a self, new: &'a PlaceMap, kind: Kind, (rec, now): (usize, usize), cur: u8, page: u8) -> Option<(&'a Prog, &'a Prog)> {
+        self.holding(kind, rec, cur, page).find_map(|(_, p)| Some((p, new.made_of(kind, now, p.src)?)))
+    }
+
+    /// The program made of `src` here: the sounding record's own, else any other's, else a command's.
+    fn made_of(&self, kind: Kind, rec: usize, src: Src) -> Option<&Prog> {
+        let all = (0..self.recs.len()).filter_map(|r| self.of(kind, r));
+        self.of(kind, rec).into_iter().chain(all)
+            .chain(self.cmd_curve.iter().filter(|(k, _)| *k == kind).map(|(_, p)| p))
+            .find(|p| !p.is_empty() && p.src == src)
     }
 
     /// The row a playhead names, as a curve row, from one of the song's own lanes.
@@ -369,16 +407,25 @@ impl PlaceMap {
     /// The merged wave program `ptr` is in: the sounding record's, else any other's, else a
     /// re-point's. The same partition argument as `owner`.
     pub fn wave_owner(&self, rec: usize, ptr: u8) -> Option<(Owner, &WaveProg)> {
-        if ptr == 0 {
-            return None;
-        }
-        if let Some(w) = self.recs.get(rec).map(|r| &r.wave).filter(|w| w.holds(ptr)) {
-            return Some((Owner::Sounding, w));
-        }
-        if let Some((i, w)) = self.recs.iter().enumerate().map(|(i, r)| (i, &r.wave)).find(|(_, w)| w.holds(ptr)) {
-            return Some((Owner::Record(i), w));
-        }
-        self.cmd_wave.iter().enumerate().find(|(_, w)| w.holds(ptr)).map(|(i, w)| (Owner::Command(i), w))
+        self.wave_holding(rec, ptr).next()
+    }
+
+    fn wave_holding(&self, rec: usize, ptr: u8) -> impl Iterator<Item = (Owner, &WaveProg)> {
+        let own = self.recs.get(rec).map(|r| (Owner::Sounding, &r.wave));
+        let recs = self.recs.iter().enumerate().map(|(i, r)| (Owner::Record(i), &r.wave));
+        let cmds = self.cmd_wave.iter().enumerate().map(|(i, w)| (Owner::Command(i), w));
+        own.into_iter().chain(recs).chain(cmds).filter(move |(_, w)| ptr != 0 && w.holds(ptr))
+    }
+
+    /// `both` for the merged wave programs.
+    pub fn wave_both<'a>(&'a self, new: &'a PlaceMap, (rec, now): (usize, usize), ptr: u8) -> Option<(&'a WaveProg, &'a WaveProg)> {
+        self.wave_holding(rec, ptr).find_map(|(_, w)| Some((w, new.wave_made_of(now, w.pitch_lane, w.wave_lane)?)))
+    }
+
+    /// `made_of` for the merged wave programs, each made of a pitch lane and a waveform lane.
+    fn wave_made_of(&self, rec: usize, pitch: u16, wave: u16) -> Option<&WaveProg> {
+        self.recs.get(rec).into_iter().chain(&self.recs).map(|r| &r.wave).chain(&self.cmd_wave)
+            .find(|w| !w.is_empty() && (w.pitch_lane, w.wave_lane) == (pitch, wave))
     }
 }
 

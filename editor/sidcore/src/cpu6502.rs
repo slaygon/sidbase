@@ -56,6 +56,20 @@ impl Bus {
     }
 }
 
+/// The address the instruction `op arg` reaches when it takes one whole, plain or indexed, and whether it
+/// reads what is there before it writes it.
+pub fn reaches(op: u8, arg: u16, x: u8, y: u8) -> Option<(u16, bool)> {
+    let at = match op & 0x1f {
+        _ if matches!(op, 0x20 | 0x4c | 0x6c) => return None, // jsr, jmp: an address to go to
+        0x0c..=0x0e => arg,
+        0x19 => arg.wrapping_add(y as u16),
+        0x1e if op == 0xbe => arg.wrapping_add(y as u16),
+        0x1c..=0x1e => arg.wrapping_add(x as u16),
+        _ => return None,
+    };
+    Some((at, op & 0xe0 != 0x80)) // the stores
+}
+
 /// Split a PSID/RSID file into (load address, body, init, play).
 pub fn load_psid(d: &[u8]) -> (u16, Vec<u8>, u16, u16) {
     assert!(&d[0..4] == b"PSID" || &d[0..4] == b"RSID", "not a PSID file");
@@ -102,6 +116,11 @@ impl Cpu {
     /// Call `addr` as a subroutine and run until its RTS. Panics rather than spinning
     /// forever: a player that does not return is a bug worth stopping on.
     pub fn run_call(&mut self, bus: &mut Bus, addr: u16) {
+        self.run_call_seen(bus, addr, |_, _| {});
+    }
+
+    /// `run_call`, with `see` shown the machine before each instruction.
+    pub fn run_call_seen(&mut self, bus: &mut Bus, addr: u16, mut see: impl FnMut(&Cpu, &Bus)) {
         bus.ram[0x01ff] = 0xff;
         bus.ram[0x01fe] = 0xfe;
         self.sp = 0xfd;
@@ -110,6 +129,7 @@ impl Cpu {
             if self.pc == RET_SENTINEL {
                 return;
             }
+            see(self, bus);
             self.step(bus);
         }
         panic!("run_call({addr:#06x}) did not return");

@@ -41,6 +41,11 @@ pub enum State {
     PulseProgram,
     /// ARP: the voice's arpeggio, and under Sticky ARP its selection (`c_arp`, `c_arpm`).
     Arpeggio,
+    /// NST: the voice's switches, each on its own (`v_nst`).
+    PulseStart,
+    CutoffStart,
+    HardRestart,
+    Reattack,
 }
 
 impl State {
@@ -64,23 +69,34 @@ impl State {
             State::WaveProgram => "the waveform program",
             State::PulseProgram => "the pulse program",
             State::Arpeggio => "the voice's arpeggio",
+            State::PulseStart => "the voice's pulse restart",
+            State::CutoffStart => "the voice's cutoff restart",
+            State::HardRestart => "the voice's hard restart",
+            State::Reattack => "the voice's re-attack",
         }
     }
 }
 
-/// What writes it: a command, by opcode and first operand, or a note's velocity.
+/// What writes it: a command, by opcode and operands, or a note's velocity.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Writer {
-    Cmd(u8, u8),
+    Cmd(u8, u8, u8),
     Velocity,
 }
+
+/// What each set of NST's switches is, a command's being the ones either operand has.
+const SWITCHES: [&[State]; 16] = {
+    use State::{CutoffStart as C, HardRestart as H, PulseStart as P, Reattack as R};
+    [&[], &[P], &[C], &[P, C], &[H], &[P, H], &[C, H], &[P, C, H],
+     &[R], &[P, R], &[C, R], &[P, C, R], &[H, R], &[P, H, R], &[C, H, R], &[P, C, H, R]]
+};
 
 /// What `w` writes in the player.
 pub fn writes(w: Writer) -> &'static [State] {
     use State::*;
     match w {
         Writer::Velocity => &[Sr],
-        Writer::Cmd(op, p1) => match op {
+        Writer::Cmd(op, p1, p2) => match op {
             cmds::TEMPO | cmds::SWING => &[Tempo],
             cmds::VOLUME => &[Volume],
             cmds::CUTOFF => &[Cutoff],
@@ -98,6 +114,7 @@ pub fn writes(w: Writer) -> &'static [State] {
                 _ => &[],
             },
             cmds::ARP => &[Arpeggio],
+            cmds::NST => SWITCHES[((p1 | p2) & 15) as usize],
             _ => &[],
         },
     }
@@ -161,7 +178,7 @@ pub fn on_ticks(song: &Song, range: Range<u32>) -> BTreeMap<u32, Vec<On>> {
                 let row = g.offset + (t - g.start);
                 let (r, c) = (row as usize, row as usize * 3);
                 if let Some(k) = cl.and_then(|cl| cl.get(c..c + 3)).filter(|k| k[0] != 0) {
-                    out.entry(t).or_default().push(On { source: Source::Clip { voice: v, clip: g.clip, seq, row }, writer: Writer::Cmd(k[0], k[1]) });
+                    out.entry(t).or_default().push(On { source: Source::Clip { voice: v, clip: g.clip, seq, row }, writer: Writer::Cmd(k[0], k[1], k[2]) });
                 }
                 if pat.and_then(|p| p.get(r * 4..r * 4 + 4)).is_some_and(velocity) {
                     out.entry(t).or_default().push(On { source: Source::Velocity { voice: v, clip: g.clip, seq, row }, writer: Writer::Velocity });
@@ -173,7 +190,7 @@ pub fn on_ticks(song: &Song, range: Range<u32>) -> BTreeMap<u32, Vec<On>> {
         for (index, e) in lane.iter().enumerate() {
             let t = u16::from_le_bytes([e[0], e[1]]) as u32;
             if range.contains(&t) && e[2] != 0 {
-                out.entry(t).or_default().push(On { source: Source::Lane { seat, index }, writer: Writer::Cmd(e[2], e[3]) });
+                out.entry(t).or_default().push(On { source: Source::Lane { seat, index }, writer: Writer::Cmd(e[2], e[3], e[4]) });
             }
         }
     }

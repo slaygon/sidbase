@@ -18,12 +18,28 @@
 .equ TIE 0
 .equ TIE_GT 0
 .equ GATE_TICK 0
+.equ GATE_ON_TICK 0
 .equ NDL 0
+.equ NST 0
+.equ NST_TAB 0
+.equ NST_LONG 0
+.equ NST_ON 0
+.equ NST_P 0
+.equ NST_C 0
+.equ NST_H 0
+.equ NST_R 0
 .equ START_ROWS 0
 .equ START_PHASE 0
+.equ START_STATE 0
+.equ START_PLAY 0
+.equ START_CHIP 0
+.equ START_HELD0 0
+.equ START_HELD1 0
+.equ START_HELD2 0
 .equ HR 0
 .equ NOHR 0
 .equ LEGATO_INS 0
+.equ LEGATO_STOP 0
 .equ HR_PARK 0
 .equ GOFF_LATE 0
 .equ HR_KEEP_FX 0
@@ -57,12 +73,15 @@
 .equ FILT_PAGES 0
 .equ FILT_ROW_ROUTING 0
 .equ INS_ROUTE 0
+.equ INS_HELD 0
 .equ FILT_LO 0
 .equ FILT_LAST 0
 .equ CUT_START 0
+.equ VOICES_DOWN 0
 .equ FX_ON_FETCH 0
 .equ FX_ON_HOLD 0
 .equ FX_LATE 0
+.equ NOTE_LATE 0
 .equ PULSE_ON_FETCH 0
 .equ PULSE_SKIP_TICK 0
 .equ PULSE_SKIP_SEQ 0
@@ -202,10 +221,6 @@ v_gate:
   .res 1
 v_wave:
   .res 1
-.if GOFF_LATE
-v_goff:
-  .res 1
-.endif
   .res 14
 v_waveptr:
   .res 1
@@ -266,11 +281,22 @@ v_gatepend:
   .res 1
   .res 19
 .endif
+.if INS_ROUTE | GATE_ON_TICK | GOFF_LATE
 .if INS_ROUTE
 v_newins:
   .res 1
+.endif
+.if GATE_ON_TICK
+v_newgate:
+  .res 1
+.endif
+.if GOFF_LATE
+v_goff:
+  .res 1
+.endif
   .res 14
 .endif
+.equ NST_PK (((NST_P == 0) == 0) & (HR_PULSE_HOLD | NOHR_PULSE_HOLD))
 .if FX_VIB | CMD_VIBSET
 v_vdepth:
   .res 1
@@ -278,6 +304,14 @@ v_vstlo:
   .res 1
 v_vsthi:
   .res 1
+.if NST
+v_nst:
+  .res 1
+.if NST_PK
+v_pulsekp:
+  .res 1
+.endif
+.endif
   .res 14
 .endif
 .if ARP_TAB
@@ -365,6 +399,15 @@ v_ra:
   .res 1
 .endif
 v_rf:
+  .res 1
+.endif
+  .res 14
+.endif
+.if NST & (FX_VIB == 0) & (CMD_VIBSET == 0)
+v_nst:
+  .res 1
+.if NST_PK
+v_pulsekp:
   .res 1
 .endif
   .res 14
@@ -463,7 +506,7 @@ _a0:
   sta play.ftype+1
   lda #SONG_VOL
   sta play.fvol+1
-  lda #1
+  lda #START_LEAD+1
   sta speed_counter
 .equ SWING ((CMD_SWING | CMD_TEMPO))
 .if SWING
@@ -511,7 +554,10 @@ init.stend:
   jsr msseed
 .endif
   jsr seqnext
+.if START_HELD0
   jsr fetch
+  dec v_dur,x
+.endif
   ldx #7
   lda #(ol1)&255
   sta v_ollo,x
@@ -526,7 +572,10 @@ init.stend:
   jsr msseed
 .endif
   jsr seqnext
+.if START_HELD1
   jsr fetch
+  dec v_dur,x
+.endif
   ldx #14
   lda #(ol2)&255
   sta v_ollo,x
@@ -540,8 +589,43 @@ init.stend:
 .if MS_CLASS
   jsr msseed
 .endif
+.if START_STATE | START_PLAY | START_CHIP | START_HELD2
   jsr seqnext
-  jmp fetch
+.if START_HELD2
+  jsr fetch
+  dec v_dur,x
+.endif
+.if START_STATE
+  ldy #START_STATE
+_a1:
+  ldx start_at-1,y
+  lda start_to-1,y
+  sta state_begin,x
+  dey
+  bne _a1
+.endif
+.if START_PLAY
+  ldy #START_PLAY
+_a2:
+  ldx play_at-1,y
+  lda play_to-1,y
+  sta play,x
+  dey
+  bne _a2
+.endif
+.if START_CHIP
+  ldy #START_CHIP
+_a3:
+  ldx chip_at-1,y
+  lda chip_to-1,y
+  sta SID,x
+  dey
+  bne _a3
+.endif
+  rts
+.else
+  jmp seqnext
+.endif
 play:
 .equ SIDCHIP $d400
 .if BUF_WRITES & (BUF_VOICE == 0)
@@ -570,30 +654,6 @@ play.msf:
   sta ms_i
   lda #MS_VOICES
   sta ms_live
-.endif
-.if GOFF_LATE
-  lda speed_counter
-  cmp #GOFF_FRAME
-  bne play.gofdone
-  ldx #0
-play.gofv:
-  lda v_goff,x
-  beq play.gofnext
-  lda #$08
-  sta v_wave,x
-  lda #0
-  sta v_waveptr,x
-  sta v_pulseptr,x
-  sta v_fx,x
-  sta v_goff,x
-play.gofnext:
-  txa
-  clc
-  adc #7
-  tax
-  cmp #21
-  bne play.gofv
-play.gofdone:
 .endif
 .if FILT_LAST
   jmp play.frame
@@ -723,9 +783,9 @@ play.swld:
   iny
 play.swlen:
   cpy #2
-  bcc _a1
+  bcc _a4
   ldy #0
-_a1:
+_a4:
   sty swing_idx
 .else
 play.swld:
@@ -757,11 +817,21 @@ play.gp2:
 play.gp3:
 .endif
 play.plain:
+.if VOICES_DOWN
+  ldx #14
+play.pc2:
+  jsr chan
+.else
   ldx #0
 play.pc0:
   jsr chan
+.endif
 .if BUF_VOICE
+.if VOICES_DOWN
+  ldx #14
+.else
   ldx #0
+.endif
   jsr vflush
 .endif
   ldx #7
@@ -771,25 +841,32 @@ play.pc1:
   ldx #7
   jsr vflush
 .endif
+.if VOICES_DOWN
+  ldx #0
+play.pc0:
+.else
   ldx #14
-.if FILT_LAST
 play.pc2:
-  jsr chan
-.if BUF_VOICE
-  ldx #14
-  jsr vflush
 .endif
-  jmp play.filt
-.else
-.if BUF_VOICE
-play.pc2:
+.if FILT_LAST | BUF_VOICE
   jsr chan
-  ldx #14
-  jmp vflush
 .else
-play.pc2:
   jmp chan
 .endif
+.if BUF_VOICE
+.if VOICES_DOWN
+  ldx #0
+.else
+  ldx #14
+.endif
+.if FILT_LAST
+  jsr vflush
+.else
+  jmp vflush
+.endif
+.endif
+.if FILT_LAST
+  jmp play.filt
 .endif
 .if NDL
 play.ndlp:
@@ -817,30 +894,50 @@ play.sp3:
   jmp play.plain
 .endif
 play.tick:
-  ldx #0
-  jsr chan_tick
-.if BUF_VOICE
-  ldx #0
-  jsr vflush
-.endif
-  ldx #7
-  jsr chan_tick
-.if BUF_VOICE
-  ldx #7
-  jsr vflush
-.endif
+.if VOICES_DOWN
   ldx #14
+.else
+  ldx #0
+.endif
+  jsr chan_tick
+.if BUF_VOICE
+.if VOICES_DOWN
+  ldx #14
+.else
+  ldx #0
+.endif
+  jsr vflush
+.endif
+  ldx #7
+  jsr chan_tick
+.if BUF_VOICE
+  ldx #7
+  jsr vflush
+.endif
+.if VOICES_DOWN
+  ldx #0
+.else
+  ldx #14
+.endif
 .if FILT_LAST
   jsr chan_tick
 .if BUF_VOICE
+.if VOICES_DOWN
+  ldx #0
+.else
   ldx #14
+.endif
   jsr vflush
 .endif
   jmp play.filt
 .else
 .if BUF_VOICE
   jsr chan_tick
+.if VOICES_DOWN
+  ldx #0
+.else
   ldx #14
+.endif
   jmp vflush
 .else
   jmp chan_tick
@@ -1303,7 +1400,7 @@ chan_done:
   cmp v_gt,x
   bne pulse
   lda v_dur,x
-.if VIB_OFFSET | CMD_BENDL | CMD_ESC
+.if VIB_OFFSET | CMD_BENDL | CMD_ESC | PULSE_SKIP_TICK
   bne pulse
   jmp fetch
 .else
@@ -1470,7 +1567,7 @@ fetch_notef:
   sta v_newnote,x
   jmp fetch.fin
 .endif
-.equ PFX3 (GLIDE | GLIDE_FUSED | ACCENT | KEYON | NDL)
+.equ PFX3 (GLIDE | GLIDE_FUSED | ACCENT | KEYON | NDL | NST)
 .if FETCH_LADDER
 fetch_n90:
 .if PFX3
@@ -1511,6 +1608,12 @@ fetch_cesc2:
 .endif
 .endif
 fetch:
+.if GOFF_LATE
+  lda v_goff,x
+  beq fetch.read
+  jmp goff_now
+fetch.read:
+.endif
   lda v_seqlo,x
   sta ZP
   lda v_seqhi,x
@@ -1555,7 +1658,16 @@ fetch.nocmd:
 .equ BPFX (PFX3 | INSTR_ESC)
 .if BPFX
   cmp #$b0
+.if NST
+  bcs fetch.pfx3t
+.else
+.if GOFF_LATE | LEGATO_STOP
+  bcc fetch.ins
+  jmp fetch.bpfx
+.else
   bcs fetch.bpfx
+.endif
+.endif
 .endif
 fetch.ins:
   and #$0f
@@ -1569,8 +1681,17 @@ fetch.ins2:
   lda (ZP),y
 fetch.pfx3t:
 .if PFX3 & (FETCH_LADDER == 0)
+.if NST
+  cmp #$b0
+.else
   cmp #$b1
+.endif
+.if GOFF_LATE | LEGATO_STOP
+  bcc fetch.noins
+  jmp fetch.bpfx
+.else
   bcs fetch.bpfx
+.endif
 .endif
 fetch.noins:
 .if FETCH_LADDER
@@ -1611,18 +1732,47 @@ fetch.term:
   lda v_newflags,x
   bne fetch.fin
 .endif
+.if NST_ON
+  jsr nst_cls
+  bmi fetch.none
+  asl
+  bmi fetch.gate
+.else
+.if NST_R
+  lda v_nst,x
+  and #NST_R
+  bne fetch.none
+.endif
 .if (HR & NOHR) | LEGATO_INS
   lda v_instr,x
 .endif
 .if LEGATO_INS
 fetch.flg:
   cmp #FIRSTLEGATO
-  bcs fetch.fin
+  bcs fetch.none
 .endif
 .if HR & NOHR
 fetch.fnh:
   cmp #FIRSTNOHR
-  bcs fetch.nohr
+  bcs fetch.gate
+.endif
+.if NST_H
+  lda v_nst,x
+  and #NST_H
+  bne fetch.gate
+.endif
+.endif
+.if GOFF_LATE
+.if HR
+  lda #$81
+  jsr goff_wait
+  jmp fetch.hr
+.endif
+fetch.gate:
+  lda #$01
+  jsr goff_wait
+  jmp fetch.nohr
+fetch.hr:
 .endif
 .if HR
 .if GATE_FIRST
@@ -1641,24 +1791,16 @@ fetch.hrad:
   sta SID+5,x
 .endif
 .if HR_PULSE_HOLD & (NOHR_PULSE_HOLD == 0)
+.if NST_PK
+  lda v_pulseptr,x
+  beq fetch.hkept
+  sta v_pulsekp,x
+.endif
   lda #0
   sta v_pulseptr,x
+.if NST_PK
+fetch.hkept:
 .endif
-.if GOFF_LATE
-  tya
-  pha
-  ldy v_instr,x
-  lda ins_gt,y
-  and #$40
-  sta v_goff,x
-  pla
-  tay
-  lda v_goff,x
-  beq fetch.parknow
-  lda #GOFF_FRAME
-  sta v_goff,x
-  jmp fetch.fin
-fetch.parknow:
 .endif
 .if HR_PARK
   jmp fetch.park
@@ -1668,17 +1810,39 @@ fetch.parknow:
   sta v_fx,x
 .endif
 .endif
+.if GOFF_LATE == 0
+fetch.gate:
+.endif
 fetch.nohr:
 .if NOHR_PULSE_HOLD
 .if ARP_WALK
   jsr hold_walk
 .else
+.if NST_PK
+  lda v_pulseptr,x
+  beq fetch.nkept
+  sta v_pulsekp,x
+.endif
   lda #0
   sta v_pulseptr,x
+.if NST_PK
+fetch.nkept:
+.endif
 .endif
 .endif
   lda #$fe
   sta v_gate,x
+.if LEGATO_STOP
+  bne fetch.fin
+fetch.none:
+.if HR_PULSE_HOLD | NOHR_PULSE_HOLD
+  jsr goff_hold
+.endif
+  lda #0
+  sta v_fx,x
+.else
+fetch.none:
+.endif
 fetch.fin:
   iny
   lda (ZP),y
@@ -1686,6 +1850,9 @@ fetch.fin:
   tya
 fetch.keep:
   sta v_pattptr,x
+.if GOFF_LATE
+fetch.tail:
+.endif
 .if RT_SKIP | FX_ON_FETCH
 .if PULSE_ON_FETCH
   jmp pulse.pgo
@@ -1727,7 +1894,7 @@ fetch.store:
   cmp #$7f
   bne fetch.hold
   lda #$fe
-.if GATE_TICK
+.if GATE_TICK | GATE_ON_TICK
   sta v_newgate,x
 .else
   sta v_gate,x
@@ -1752,6 +1919,34 @@ fetch.hkeep:
 .endif
 .if BPFX
 fetch.bpfx:
+.if NST
+.if GLIDE | GLIDE_FUSED | ACCENT | KEYON | NDL | INSTR_ESC
+  cmp #$b8
+  bcc fetch.bnst
+.endif
+.if NST_LONG
+  iny
+  lda (ZP),y
+.endif
+.if NST_TAB
+  sty tmp
+  tay
+  lda v_nst,x
+.if NST_LONG
+  and nst_and,y
+  ora nst_or,y
+.else
+  and nst_and-$b8,y
+  ora nst_or-$b8,y
+.endif
+  ldy tmp
+.endif
+  sta v_nst,x
+  iny
+  lda (ZP),y
+  jmp fetch.pfx3t
+fetch.bnst:
+.endif
 .if NDL
   cmp #$b7
   beq fetch.bndl
@@ -1806,11 +2001,19 @@ fetch.b3:
 fetch.b0:
   iny
   lda (ZP),y
+.if INS_HELD
+  and #$7f
   sta v_instr,x
+  cmp (ZP),y
+  bne fetch.b0in
+.else
+  sta v_instr,x
+.endif
 .if INS_ROUTE
   lda #1
   sta v_newins,x
 .endif
+fetch.b0in:
   jmp fetch.ins2
 .endif
 .if KEYON | GLIDE_FUSED
@@ -1853,7 +2056,7 @@ fetch.b6:
 fetch.b4:
 .if KEYON
   lda #$ff
-.if GATE_TICK
+.if GATE_TICK | GATE_ON_TICK
   sta v_newgate,x
 .else
   sta v_gate,x
@@ -1896,9 +2099,99 @@ fetch.park:
   sta v_wave,x
   lda #0
   sta v_waveptr,x
+.if NST_P == 0
   sta v_pulseptr,x
+.endif
   sta v_fx,x
+.if NST_P
+  lda v_nst,x
+  and #NST_P
+  bne fetch.pkd
+  sta v_pulseptr,x
+fetch.pkd:
+.endif
+.if GOFF_LATE
+  lda v_goff,x
+  beq fetch.pkf
+  jmp goff_now.done
+fetch.pkf:
+.endif
   jmp fetch.fin
+.endif
+.if (GOFF_LATE | LEGATO_STOP) & (HR_PULSE_HOLD | NOHR_PULSE_HOLD)
+goff_hold:
+.if ARP_WALK
+  jmp hold_walk
+.else
+.if NST_PK
+  lda v_pulseptr,x
+  beq goff_hold.held
+  sta v_pulsekp,x
+.endif
+  lda #0
+  sta v_pulseptr,x
+goff_hold.held:
+  rts
+.endif
+.endif
+.if GOFF_LATE
+goff_wait:
+  sta v_goff,x
+.if NDL
+  lda v_ndl,x
+  bne goff_wait.now
+.endif
+  sty tmp
+  ldy v_instr,x
+  lda ins_gt,y
+  ldy tmp
+  and #$3f
+  cmp #1
+  bne goff_wait.now
+  sta v_gt,x
+  pla
+  pla
+.if HR_PULSE_HOLD | NOHR_PULSE_HOLD
+  jsr goff_hold
+.endif
+.if (HR_PARK == 0) & (HR_KEEP_FX == 0)
+  lda v_goff,x
+  cmp #1
+  beq goff_wait.fx
+  lda #0
+  sta v_fx,x
+goff_wait.fx:
+.endif
+  jmp fetch.fin
+goff_wait.now:
+  lda #0
+  sta v_goff,x
+  rts
+goff_now:
+.if HR
+  bpl goff_now.gate
+.if GATE_FIRST
+  lda #HR_AD
+  sta SID+5,x
+  lda #HR_SR
+  sta SID+6,x
+.else
+  lda #HR_SR
+  sta SID+6,x
+  lda #HR_AD
+  sta SID+5,x
+.endif
+.if HR_PARK
+  jmp fetch.park
+.endif
+goff_now.gate:
+.endif
+  lda #$fe
+  sta v_gate,x
+goff_now.done:
+  lda #0
+  sta v_goff,x
+  jmp fetch.tail
 .endif
 .if ARP_WALK
 hold_walk:
@@ -1908,8 +2201,27 @@ hold_walk:
   ldy tmp
   and #$40
   bne hold_walk.walk
+.if NST_PK
+  lda v_pulseptr,x
+  beq hold_walk.walk
+  sta v_pulsekp,x
+  lda #0
+.endif
   sta v_pulseptr,x
 hold_walk.walk:
+  rts
+.endif
+.if NST_ON
+nst_cls:
+  sty tmp
+  ldy v_instr,x
+  lda v_nst,x
+  asl
+  asl
+  eor #$ff
+  and ins_cls,y
+  ldy tmp
+  ora v_nst,x
   rts
 .endif
 .if SEQ_SPREAD
@@ -2026,10 +2338,14 @@ chan_tick.noseam:
   cmp #$7e
   bne chan_tick.note
 chan_tick.cmd:
-.if GATE_TICK
+.if GATE_TICK | GATE_ON_TICK
   lda v_newgate,x
   beq chan_tick.ngt
+.if GATE_ON_TICK
+  sta v_gate,x
+.else
   sta v_gatepend,x
+.endif
   lda #0
   sta v_newgate,x
 chan_tick.ngt:
@@ -2057,6 +2373,17 @@ chan_tick.cclr2:
   lda #0
   sta v_newcmd,x
 chan_tick.nocmd2:
+.endif
+.if NOTE_LATE
+  lda v_newflags,x
+  beq chan_tick.steps
+  lda #0
+  sta v_newflags,x
+  lda v_wave,x
+  and v_gate,x
+  sta SID+4,x
+  rts
+chan_tick.steps:
 .endif
   jmp chan
 chan_tick.note:
@@ -2118,9 +2445,9 @@ chan_tick.nobl:
   lda #5
 .if GLIDE_FUSED2
   cpy #$40
-  bcc _a2
+  bcc _a5
   lda #7
-_a2:
+_a5:
 .endif
   sta v_fx,x
   lda v_newglide,x
@@ -2147,8 +2474,10 @@ chan_tick.chain:
 chan_tick.grate:
 .endif
   sta v_param,x
+.if NOTE_LATE == 0
   lda #0
   sta v_newflags,x
+.endif
   jmp chan_tick.cmd
 .endif
 .endif
@@ -2168,7 +2497,9 @@ chan_tick.tie:
 .endif
   tay
   lda #0
+.if NOTE_LATE == 0
   sta v_newflags,x
+.endif
 .if VIB_SF2 == 0
   sta v_vibtime,x
 .endif
@@ -2266,14 +2597,21 @@ chan_tick.rc:
   sta v_rc,x
 .endif
 .endif
+.if GOFF_LATE
+  lda #0
+  sta v_goff,x
+  lda v_gdef,x
+  sta v_gt,x
+.else
   lda ins_gt,y
-.if INS_ROUTE | ARP_WALK | GOFF_LATE
+.if INS_ROUTE | ARP_WALK
   and #$3f
 .endif
-  bne _a3
+  bne _a6
   lda v_gdef,x
-_a3:
+_a6:
   sta v_gt,x
+.endif
   lda ins_fx,y
   sta v_fx,x
   lda ins_vparam,y
@@ -2305,16 +2643,44 @@ chan_tick.fwdone:
   and v_gate,x
   sta SID+4,x
 .endif
-  lda ins_pulse,y
+.if NST_P
+  lda v_nst,x
+  and #NST_P
+.if NST_PK
+  beq chan_tick.pnew
+  lda v_pulsekp,x
   beq chan_tick.nopulse
   sta v_pulseptr,x
   lda #0
+  beq chan_tick.pkept
+chan_tick.pnew:
+.else
+  bne chan_tick.nopulse
+.endif
+.endif
+  lda ins_pulse,y
+.if NST_PK
+  beq chan_tick.pkept
+.else
+  beq chan_tick.nopulse
+.endif
+  sta v_pulseptr,x
+  lda #0
   sta v_plleft,x
+.if NST_PK
+chan_tick.pkept:
+  sta v_pulsekp,x
+.endif
 chan_tick.nopulse:
 .if FILTER
 .if FILTER_ANY == 0
 chan_tick.own:
   cpx #OWNER
+  bne chan_tick.nofilt
+.endif
+.if NST_C
+  lda v_nst,x
+  and #NST_C
   bne chan_tick.nofilt
 .endif
   lda ins_filt,y
@@ -2411,10 +2777,26 @@ chan_tick.arpset:
   ldy tmp
 .endif
 .if ADSR_SF2
+.if NST_ON
+  jsr nst_cls
+  and #$c0
+  bne chan_tick.cadaver
+.else
 .if NOHR
 chan_tick.fnh2:
   cpy #FIRSTNOHR
   bcs chan_tick.cadaver
+.else
+.if LEGATO_INS & (((NST_H == 0) == 0) | ((NST_R == 0) == 0))
+  cpy #FIRSTLEGATO
+  bcs chan_tick.cadaver
+.endif
+.endif
+.if NST_H | NST_R
+  lda v_nst,x
+  and #NST_NW
+  bne chan_tick.cadaver
+.endif
 .endif
   lda ins_sr,y
 .if ACCENT
@@ -2665,12 +3047,12 @@ c_filter.keepft:
   sta flt_rout
   pla
 .if FILTER
-  bne _a4
+  bne _a7
   sta play.fstep+1
 .if MS_FILT
   sta ms_fv
 .endif
-_a4:
+_a7:
 .endif
   rts
 .endif
@@ -3660,13 +4042,13 @@ code_end:
   .org GEN_ADDR
 freq_gen:
   ldx #11
-_a5:
+_a8:
   lda freq_seed_lo,x
   sta freq_lo+84,x
   lda freq_seed_hi,x
   sta freq_hi+84,x
   dex
-  bpl _a5
+  bpl _a8
   ldx #83
   ldy #18
 freq_gen.fgen:
@@ -3678,10 +4060,10 @@ freq_gen.fgen:
   sta freq_lo,x
   txa
   cmp freq_fix,y
-  bne _a6
+  bne _a9
   inc freq_lo,x
   dey
-_a6:
+_a9:
   dex
   bne freq_gen.fgen
   lda #$17
@@ -3689,12 +4071,12 @@ _a6:
   lda #$01
   sta freq_hi
   ldx #31
-_a7:
+_a10:
   lda #$ff
   sta freq_lo+96,x
   sta freq_hi+96,x
   dex
-  bpl _a7
+  bpl _a10
   jmp init
 freq_seed_lo:
   .byte $71, $42, $89, $4f, $9b, $74, $e2, $f0, $a6, $0e, $33, $20

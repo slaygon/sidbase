@@ -178,6 +178,10 @@ pub fn composite(vib: Option<&Vib17>, gl: &Glide, ftab: &[u32], v_note: u8) -> i
     }
 }
 
+/// A glide's fused curve, its rows and the one they loop to, or None where it went to the chain.
+pub type Fused = Option<(Vec<Row>, usize, FusedInfo)>;
+
+#[derive(Clone, Debug)]
 pub struct FusedInfo {
     pub frames: usize,
     pub loop_at: usize,
@@ -306,7 +310,7 @@ impl<'a> VoiceSim<'a> {
     /// the new note, from the state the player's register holds on the frame before the
     /// tick, for every frame from Tg+1 until the state repeats; then a loop. `None` when the
     /// state never repeats within `max_frames`.
-    pub fn fused_curve(&mut self, frame: usize, max_frames: usize) -> Option<(Vec<Row>, usize, FusedInfo)> {
+    pub fn fused_curve(&mut self, frame: usize, max_frames: usize) -> Fused {
         assert_eq!(self.frame, frame, "fused_curve at the glide's own frame");
         let new_note = self.glide_note.expect("a glide was set up");
         let mut rgl_before = self.reg_before.clone().unwrap_or_else(Glide::new);

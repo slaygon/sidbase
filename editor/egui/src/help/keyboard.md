@@ -16,6 +16,7 @@ too (the [Keys](input.md) page).
 | Space, F2 | play / pause |
 | F1 | play from the top |
 | F3 | play a clip round and round: the one open in the clip editor, else those picked on the timeline, else the one under the playhead on the voice of the clip last clicked; in Tracker, the one under the cursor |
+| Shift + F3 | play the record range round and round, as F3 plays a clip |
 | Esc | in a text field, leave the field and nothing else; while dragging clips, give the drag up and put them back; otherwise close Preferences or the open tab (song settings, clip editor, instrument, live clips), leave a maximised scope, drop a selection |
 | F5 / F6 | entry octave down / up |
 | F7 / F8 | default instrument down / up |
@@ -182,7 +183,7 @@ A note entered plays on the voice you are editing for as long as you hold the ke
 
 | key | action |
 |-----|--------|
-| `0`-`F` in the type cell | the opcode in hex: every command but `ARP` is one digit (`E` = `VIB`), `ARP` is `1` then `0`, and `0` removes the command |
+| `0`-`F` in the type cell | the opcode in hex: one digit (`E` = `VIB`), but two for `ARP`, `1` then `0`, and for `NST`, `1` then `1`; `0` removes the command |
 | `+` / `-` in the type cell | the next / previous command the list beside it offers; `-` from the first removes the command |
 | `0`-`F` in p1 / p2 | a hex parameter (rolls in two digits) |
 | `+` / `-` in p1 / p2 | the parameter one up / down, skipping values the song can't play |

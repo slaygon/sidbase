@@ -5,6 +5,8 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
+use sidcore::pack3::{HrWindow, SlideFrames};
+
 use eframe::egui;
 
 #[path = "midi.rs"]
@@ -244,6 +246,8 @@ fn prefs_load() {
             "audio_channels" => sidcore::set_output_channels(
                 v.split('-').next().and_then(|a| a.trim().parse::<u16>().ok()).and_then(|a| a.checked_sub(1)),
             ),
+            // the USBSID-Pico's SID the song plays on, from 1
+            "board_sid" => sidcore::set_board_sid(v.trim().parse::<u8>().ok().filter(|n| (1..=4).contains(n))),
             _ => {
                 UI_PREFS_READ.lock().unwrap().push((k.to_owned(), v.to_owned()));
                 kept += &format!("{k} {v}\n");
@@ -259,7 +263,7 @@ fn prefs_save() {
         let _ = std::fs::create_dir_all(d);
     }
     let text = format!(
-        "theme {}\ntext_scale {}\nzoom {}\ncurve_drag {}\nlow_latency {}\n{}{}{}{}{}",
+        "theme {}\ntext_scale {}\nzoom {}\ncurve_drag {}\nlow_latency {}\n{}{}{}{}{}{}",
         THEMES[THEME.load(Ordering::Relaxed)].0,
         egui_daw::text_scale(),
         f32::from_bits(ZOOM.load(Ordering::Relaxed)),
@@ -269,6 +273,7 @@ fn prefs_save() {
         sidcore::output_device().map_or(String::new(), |d| format!("audio_output {d}\n")),
         sidcore::interface_device().map_or(String::new(), |d| format!("audio_interface {d}\n")),
         sidcore::output_channels().map_or(String::new(), |f| format!("audio_channels {}-{}\n", f + 1, f + 2)),
+        sidcore::board_sid().map_or(String::new(), |n| format!("board_sid {n}\n")),
         UI_PREFS.lock().unwrap(),
     );
     let _ = std::fs::write(p, text);
@@ -1019,7 +1024,7 @@ fn span_lead() -> u32 {
 // nothing in it plays nothing to arrange with and does not count: a new song's voices each start
 // with one empty bar, which would cut every take there at each bar line. Nor does an earlier take's
 // clip, which is as long as what was played on it, until it is renamed. With none, four of the
-// song's bars from its start, or as many bars, else beats, as a clip may hold.
+// song's bars from its start.
 fn take_grid(s: &sidcore::Song, region: (u32, u32), recorded: u8) -> (u32, u32) {
     let holds = |lanes: &[Vec<u8>], c: &sidcore::ClipInst, len: u32, w: usize| {
         lanes.get(c.seq as usize).is_some_and(|l| l.iter().skip(c.offset as usize * w).take(len as usize * w).any(|&b| b != 0))
@@ -1028,7 +1033,7 @@ fn take_grid(s: &sidcore::Song, region: (u32, u32), recorded: u8) -> (u32, u32) 
     for v in (0..3).filter(|v| recorded & (1 << v) == 0) {
         for c in &s.arrangement[v] {
             let len = s.played_len(c);
-            if (1..=255).contains(&len) && c.start < region.1 && c.start + len > region.0 && c.name != TAKE_CLIP
+            if len > 0 && c.start < region.1 && c.start + len > region.0 && c.name != TAKE_CLIP
                 && (holds(&s.pool, c, len, 4) || holds(&s.cmds, c, len, 3)) {
                 clips.push((len, c.start));
             }
@@ -1038,9 +1043,8 @@ fn take_grid(s: &sidcore::Song, region: (u32, u32), recorded: u8) -> (u32, u32) 
     if let Some(&(len, start)) = clips.iter().max_by_key(|c| (count(c.0), c.0, std::cmp::Reverse(c.1))) {
         return (len, start % len);
     }
-    let beat = s.params.beat_ticks.max(1) as u32;
-    let bar = s.params.time_sig[0].max(1) as u32 * beat;
-    (if 4 * bar <= 255 { 4 * bar } else if bar <= 255 { 255 / bar * bar } else { 255 / beat * beat }, 0)
+    let bar = s.params.time_sig[0].max(1) as u32 * s.params.beat_ticks.max(1) as u32;
+    (4 * bar, 0)
 }
 
 // Where something other than empty steps would play on each voice in place of a piece of a take left
@@ -1718,6 +1722,8 @@ pub enum MidiTarget {
     PlayTop,
     /// the clip played round and round (`play_clip`)
     PlayClip,
+    /// the record range played round and round (`play_range`)
+    PlayRange,
     /// the transport's clip buttons, Ctrl+Left and Ctrl+Right (`ctrl_jump`)
     ClipBack,
     ClipNext,
@@ -2117,13 +2123,17 @@ fn bars_of_text(t: &str) -> Option<f64> {
 }
 
 // The loop's (start, loop point, end) with one of them -- 0, 1 or 2 -- set at tick `t`: one set
-// past another pushes it along, so start <= loop point <= end, and on a
-// new song's 0/0/0 "Set locator end point" at bar 5 is a loop from 0 to there.
+// past another pushes it along, so start <= loop point < end, and on a
+// new song's 0/0/0 "Set locator end point" at bar 5 is a loop from 0 to there. The end stays a tick
+// past the loop point: with nothing between the two the song plays on past them (`refresh_cycle`).
 fn loop_point((a, r, b): (u32, u32, u32), which: usize, t: u32) -> (u32, u32, u32) {
     match which {
-        0 => (t, r.max(t), b.max(t)),
-        1 => (a.min(t), t, b.max(t)),
-        _ => (a.min(t), r.min(t), t),
+        0 => (t, r.max(t), b.max(r.max(t) + 1)),
+        1 => (a.min(t), t, b.max(t + 1)),
+        _ => {
+            let t = t.max(1);
+            (a.min(t - 1), r.min(t - 1), t)
+        }
     }
 }
 
@@ -3076,6 +3086,114 @@ fn rpt_cmd_picker(ui: &mut egui::Ui, pal: &Palette, r: Rect, span: (f32, f32), c
     picked
 }
 
+/// One of NST's switches as a composer has it: its name, its letter in the clip editor's box, and what it may
+/// be set to -- the word on the button, what the command says then, the setting and the button's help.
+struct NstRow {
+    name: &'static str,
+    letter: &'static str,
+    switch: u8,
+    to: &'static [(&'static str, &'static str, sidcore::cmds::Switch, &'static str)],
+}
+
+const NST_ROWS: [NstRow; 4] = {
+    use sidcore::cmds::{Switch::{Off, On, Own}, NST_CUTOFF, NST_HR, NST_PULSE, NST_REATTACK};
+    [
+        NstRow { name: "Pulse", letter: "P", switch: NST_PULSE, to: &[
+            ("restarts", "pulse restarts", On, "Every note starts its instrument's pulse curve, as notes do without this command."),
+            ("runs on", "pulse runs on", Off, "Notes leave the pulse alone: the curve that is playing goes on under them."),
+        ] },
+        NstRow { name: "Cutoff", letter: "C", switch: NST_CUTOFF, to: &[
+            ("restarts", "cutoff restarts", On, "Every note starts its instrument's cutoff curve or table, as notes do without this command."),
+            ("runs on", "cutoff runs on", Off, "Notes leave the cutoff alone: the curve or table that is playing goes on under them."),
+        ] },
+        NstRow { name: "Hard restart", letter: "H", switch: NST_HR, to: &[
+            ("on", "hard restart on", On, "Every note gets a hard restart, also where its instrument's is off. It needs the Re-attack."),
+            ("off", "hard restart off", Off, "No note gets a hard restart."),
+            ("instrument's", "hard restart as the instrument has it", Own, "Each instrument's own Hard restart again."),
+        ] },
+        NstRow { name: "Re-attack", letter: "R", switch: NST_REATTACK, to: &[
+            ("on", "re-attack on", On, "Every note lets the one before it go and attacks, also where its instrument's Re-attack is off."),
+            ("off", "re-attack off", Off, "Notes go on at the level the one before them is at, with no new attack and no hard restart."),
+            ("instrument's", "re-attack as the instrument has it", Own, "Each instrument's own Re-attack again."),
+        ] },
+    ]
+};
+
+impl NstRow {
+    /// The setting the command gives the switch, as its place in `to`: a program is On in either of the two ways
+    /// to say it.
+    fn set(&self, p: (u8, u8)) -> Option<usize> {
+        let to = sidcore::cmds::nst_switch(p, self.switch)?;
+        self.to.iter().position(|t| t.2 == to).or(Some(0))
+    }
+}
+
+/// What an NST does, in words: each switch it sets and to what.
+fn nst_text(p: (u8, u8)) -> String {
+    let set: Vec<&str> = NST_ROWS.iter().filter_map(|r| r.set(p).map(|k| r.to[k].1)).collect();
+    if set.is_empty() { "nothing set".into() } else { set.join(", ") }
+}
+
+/// An NST's switches, a row each with every setting on it and the one it has lit -- none where the command
+/// leaves the switch as it is, which a click on the lit one goes back to. `stacked` puts a switch's name over its
+/// settings, for a list too narrow to have them beside it. Returns the operands after a click.
+fn nst_rows(ui: &mut egui::Ui, pal: &Palette, p: (u8, u8), stacked: bool) -> Option<(u8, u8)> {
+    let mut now = None;
+    for row in &NST_ROWS {
+        let set = row.set(p);
+        ui.label(egui::RichText::new(row.name).size(egui_daw::ts(11.0)).color(pal.text_dim));
+        let mut settings = |ui: &mut egui::Ui| {
+            for (k, &(word, _, to, help)) in row.to.iter().enumerate() {
+                let lit = set == Some(k);
+                let r = lit_toggle(ui, pal, word, lit, false);
+                if r.on_hover_text(if lit { format!("{help} Click again to leave the switch as it is.") } else { help.to_string() }).clicked() {
+                    now = Some(sidcore::cmds::nst_with(p, row.switch, (!lit).then_some(to)));
+                }
+            }
+        };
+        if stacked { ui.horizontal_wrapped(&mut settings); } else { ui.horizontal(&mut settings); }
+        if !stacked {
+            ui.end_row();
+        }
+    }
+    now
+}
+
+/// An NST's switches in a box at `r`: the letters of the ones it sets, + on, - off and = the instrument's own,
+/// over a list of all four as `nst_rows` has them, standing as the VBC's does over `span` and open until a
+/// click outside it, since a command may set several. Returns the operands after a click.
+fn nst_cmd_picker(ui: &mut egui::Ui, pal: &Palette, r: Rect, span: (f32, f32), cur: (u8, u8)) -> Option<(u8, u8)> {
+    use sidcore::cmds::Switch;
+    let resp = ui.put(r, egui::Button::new(""));
+    let short: String = NST_ROWS.iter().filter_map(|row| row.set(cur).map(|k| match row.to[k].2 {
+        Switch::On => format!("{}+", row.letter),
+        Switch::Off => format!("{}-", row.letter),
+        Switch::Own => format!("{}=", row.letter),
+    })).collect();
+    // all four at any text size in a box that has one width
+    let lay = |size: f32| ui.painter().layout_no_wrap(if short.is_empty() { "-".into() } else { short.clone() }, egui::FontId::monospace(size), pal.text);
+    let size = egui_daw::ts(9.0);
+    let text = lay(size * ((r.width() - 4.0) / lay(size).size().x).min(1.0));
+    ui.painter().galley(r.center() - text.size() / 2.0, text, pal.text);
+    let resp = resp.on_hover_text(format!("From this step on: {}.", nst_text(cur)));
+    let popup_rows = resp.id.with("rows");
+    let list = flyout_list_up(&resp, span.0, span.1, |ui, cols, w| {
+        // a switch's name beside its settings, where the room has that, and over them otherwise
+        let gap = ui.spacing().item_spacing.x;
+        let widest = |of: &dyn Fn(&NstRow) -> f32| NST_ROWS.iter().map(of).fold(0.0, f32::max);
+        let name = widest(&|r| ui.painter().layout_no_wrap(r.name.into(), egui_daw::prop(11.0), pal.text_dim).size().x);
+        let settings = widest(&|r| r.to.iter().map(|t| lit_toggle_size(ui, t.0).x + gap).sum());
+        let room = cols as f32 * (w + 6.0) - 6.0;
+        if name + settings + 10.0 > room {
+            ui.set_max_width(settings.min(room));
+            return nst_rows(ui, pal, cur, true);
+        }
+        ui.set_max_width(name + settings + 10.0);
+        egui::Grid::new(popup_rows).num_columns(2).spacing([10.0, 4.0]).show(ui, |ui| nst_rows(ui, pal, cur, false)).inner
+    }, &mut |_, _, _| {});
+    list.and_then(|(now, _)| now)
+}
+
 /// An arp program (`Song::arp_key`) written out as its offsets onto `job`, those played once dimmed
 /// and those that loop bright, as the loop strip under the lane is grey and green; past `cap` of
 /// them, "...".
@@ -3762,11 +3880,11 @@ fn arp_walk(s: &sidcore::Song, v: usize, seq: u8, offset: usize, played: usize, 
         }
         let c0 = calls[t0] + pr_get(s, seq, offset + t0).map_or(0, |b| ((b[1] >> 1) & 7) as u32);
         // A note struck where the chain ends brings the gate down its gate lead before it -- the
-        // fetch and hard restart, which stand the program still -- 2 calls unless the instrument
+        // fetch and hard restart, which stand the program still -- 2 calls unless an instrument
         // sets its own, and never the whole tick.
-        let struck = notes.get(last).is_some_and(|(m, _)| m.start as usize == t1 && !m.joined && !m.label_faint);
-        let lead = match (s.instr_gt[ins] & 0x3f) as u32 { 0 => 2, a => a }.min(calls[t1].saturating_sub(calls[t1 - 1]).saturating_sub(1));
-        let n = calls[t1].saturating_sub(if struck { lead } else { 0 }).saturating_sub(c0) as usize;
+        let struck = notes.get(last).filter(|(m, _)| m.start as usize == t1 && !m.joined && !m.label_faint);
+        let lead = struck.map_or(0, |n| pack3::gate_lead(s, ins, n.1 as usize).min(calls[t1].saturating_sub(calls[t1 - 1]).saturating_sub(1)));
+        let n = calls[t1].saturating_sub(lead).saturating_sub(c0) as usize;
         let pitch = s.lanes.get(s.instr_lanes[ins][0] as usize).filter(|l| !l.data.is_empty());
         let Ok((pp, pl)) = pack3::wave::pitch_values(pitch) else { continue };
         let walked = pack3::wave::frame_offsets(&pp, &pl, n, s.instruments[ins * 19 + 3] & 1 != 0);
@@ -4251,7 +4369,7 @@ fn link_one(s: &mut sidcore::Song, seq: u8, from: Option<usize>, to: usize, mask
                 if b[1] & 0x10 == 0 {
                     pr_set(s, seq, to, [b[0], (b[1] & !0xb0) | 0x10, b[2], 0]);
                 }
-                set_glide_rate(s, seq, to, glide_rate(s, a.unwrap_or(b[0]), b[0], k.min(next - to), sidcore::staged_fx_tick0()));
+                set_glide_rate(s, seq, to, glide_rate(s, a.unwrap_or(b[0]), b[0], k.min(next - to)));
                 return;
             }
             // $20 goes with $10: it says the glide byte is a speed-table index, and on a step
@@ -4269,7 +4387,7 @@ fn link_one(s: &mut sidcore::Song, seq: u8, from: Option<usize>, to: usize, mask
                     // has to be there by the time that note ends, and a note shorter than the gap
                     // (a gate-off right after it) would otherwise be left still sliding.
                     let span = pr_terminator(s, seq, to, pr_pat_rows(s, seq)).saturating_sub(to);
-                    let rate = glide_rate(s, a.unwrap_or(b[0]), b[0], span.max(1), sidcore::staged_fx_tick0());
+                    let rate = glide_rate(s, a.unwrap_or(b[0]), b[0], span.max(1));
                     let e = [(rate >> 8) as u8, rate as u8];
                     let idx = s.speeds.iter().position(|x| *x == e).unwrap_or_else(|| {
                         s.speeds.push(e);
@@ -4300,7 +4418,7 @@ fn glide_steps(s: &sidcore::Song, from: u8, to: u8, ctrl: u8, gl: u8, instr: u8)
     }
     let (lo, hi, _) = sidcore::pack3::freq_table_for(&s.params);
     let f = |n: u8| u16::from_le_bytes([lo[n as usize & 127], hi[n as usize & 127]]) as i32;
-    glide_call_at(s, (f(to) - f(from)).unsigned_abs().div_ceil(rate as u32), sidcore::staged_fx_tick0())
+    glide_call_at(s, (f(to) - f(from)).unsigned_abs().div_ceil(rate as u32))
 }
 
 // The rate a gliding step names: a speed-table entry, its glide byte, or with neither its
@@ -4315,27 +4433,30 @@ fn glide_rate_of(s: &sidcore::Song, ctrl: u8, gl: u8, instr: u8) -> u16 {
     }
 }
 
-// The moves a glide makes in each tick of the song's swing period: every frame but the tick's own,
-// or where the effect runs on tick 0 (`fx0`, `sidcore::staged_fx_tick0`), every frame. The period
-// is counted from the glide's note; a TEMPO or SWING command is not followed.
-fn glide_calls(s: &sidcore::Song, fx0: bool) -> Vec<(u32, u32)> {
+// The moves a glide makes in each tick of the song's swing period, by its frame rule
+// (`pack3::SlideFrames`): every frame but the tick's own, or every frame. Its note's own frame, which
+// `NotNotes` skips, is left to the caller. The period is counted from the glide's note; a TEMPO or SWING
+// command is not followed.
+fn glide_calls(s: &sidcore::Song, by: SlideFrames) -> Vec<(u32, u32)> {
     sidcore::pack3::tick_lens(s.params.speed, s.params.swing).into_iter()
-        .map(|l| (l.max(2), if fx0 { l.max(2) } else { l.max(2) - 1 }))
+        .map(|l| (l.max(2), l.max(2) - (by == SlideFrames::NotTicks) as u32))
         .collect()
 }
 
-// Where a glide's `n`th move falls, in steps from its note's: under `fx0` from its note's first
-// frame, otherwise from the frame after (`glide_calls`).
-fn glide_call_at(s: &sidcore::Song, n: u32, fx0: bool) -> f64 {
+// Where a glide's `n`th move falls, in steps from its note's: from its note's first frame where every
+// frame moves it, otherwise from the frame after.
+fn glide_call_at(s: &sidcore::Song, n: u32) -> f64 {
     if n == 0 {
         return 0.0;
     }
-    let lens = glide_calls(s, fx0);
+    let by = sidcore::pack3::slide_frames_for_song(s);
+    let n = n + (by == SlideFrames::NotNotes) as u32; // past its note's own frame
+    let lens = glide_calls(s, by);
     let period: u32 = lens.iter().map(|l| l.1).sum();
     let (mut t, mut left) = (((n - 1) / period) as usize * lens.len(), (n - 1) % period);
     for &(len, per) in lens.iter().cycle() {
         if left < per {
-            return t as f64 + (left + !fx0 as u32) as f64 / len as f64;
+            return t as f64 + (left + (by == SlideFrames::NotTicks) as u32) as f64 / len as f64;
         }
         left -= per;
         t += 1;
@@ -4347,12 +4468,14 @@ fn glide_call_at(s: &sidcore::Song, n: u32, fx0: bool) -> f64 {
 // against the frequency table it ships: on the last move before that step, or of two rates the one
 // landing nearer it where whole rates cannot land on it. Never 0: a glide at rate 0 never arrives
 // at all -- it adds nothing to its accumulator, so the voice sits on the old pitch for ever.
-fn glide_rate(s: &sidcore::Song, a: u8, b: u8, steps: usize, fx0: bool) -> u16 {
+fn glide_rate(s: &sidcore::Song, a: u8, b: u8, steps: usize) -> u16 {
     let (lo, hi, _) = sidcore::pack3::freq_table_for(&s.params);
     let f = |n: u8| u16::from_le_bytes([lo[n as usize & 127], hi[n as usize & 127]]) as i32;
     let dist = (f(b) - f(a)).unsigned_abs().max(1);
-    let calls = glide_calls(s, fx0).iter().cycle().take(steps).map(|l| l.1).sum::<u32>().max(1);
-    let lands = |r: u32| (glide_call_at(s, dist.div_ceil(r), fx0) - steps as f64).abs();
+    let by = sidcore::pack3::slide_frames_for_song(s);
+    let calls = glide_calls(s, by).iter().cycle().take(steps).map(|l| l.1).sum::<u32>()
+        .saturating_sub((by == SlideFrames::NotNotes) as u32).max(1);
+    let lands = |r: u32| (glide_call_at(s, dist.div_ceil(r)) - steps as f64).abs();
     let fast = dist.div_ceil(calls);
     let slow = (dist / calls).max(1);
     (if lands(slow) < lands(fast) { slow } else { fast }).clamp(1, 0x7fff) as u16
@@ -4622,10 +4745,11 @@ fn clip_marks_in(s: &sidcore::Song, pat: Option<(u8, usize)>, played: usize, voi
             // An ARP's operand is a pool lane, which is no number to drag: the gutter picks it by
             // name (`arp_cmd_picker`), a VBC's curve and row by its dots (`vbc_cmd_picker`), and an
             // RPT's program as drawn (`rpt_cmd_picker`).
-            // A swing word's cycle is edited in the gutter too, and a Vibrato's first row is its leg,
-            // the switch its top bit is staying in the gutter (`mark_operands`).
+            // A swing word's cycle is edited in the gutter too, as an NST's switches are in its list
+            // (`nst_cmd_picker`), and a Vibrato's first row is its leg, the switch its top bit is
+            // staying in the gutter (`mark_operands`).
             let field = |label: &str, value: u8, min: u8, max: u8, hex: bool| egui_daw::MarkField { label: label.to_string(), value, min, max, hex };
-            let fields = if matches!(op, cmds::BND | cmds::ARP | cmds::VIBRATO | cmds::RPT | cmds::SWING) {
+            let fields = if matches!(op, cmds::BND | cmds::ARP | cmds::VIBRATO | cmds::RPT | cmds::SWING | cmds::NST) {
                 Vec::new()
             } else if op == cmds::VIBSET {
                 vec![field("leg", p1 & 0x7f, 2, 127, hexd()), field("depth", p2, 0, if p1 & 0x80 != 0 { 127 } else { 255 }, hexd())]
@@ -4653,6 +4777,7 @@ fn clip_marks_in(s: &sidcore::Song, pat: Option<(u8, usize)>, played: usize, voi
                     cmds::VIBRATO => (p1 != 0).then(|| s.lanes.get(p1 as usize)).flatten().filter(|l| !l.rows.is_empty())
                         .map_or(String::new(), |_| s.curve_label(p1 as usize)),
                     cmds::RPT => rpt_label(s, p1, p2),
+                    cmds::NST => nst_text((p1, p2)),
                     _ => String::new(),
                 },
                 detail: format!("{} {}{lane}", cmds::label(op), match op {
@@ -4985,15 +5110,15 @@ fn lane_relay(st: &mut LaneStores, s: &sidcore::Song, items: &[LaneItem], to: u6
 // and not each other's rivals where they were -- as a refusal message naming the rival.
 fn placed_rival(probe: &sidcore::Song, items: &[LaneItem], seq: u8, offset: usize, voice: usize, start: u32) -> Option<String> {
     use sidcore::compete::{Source, Writer};
-    items.iter().find_map(|&(kind, j, op, p1, _)| {
+    items.iter().find_map(|&(kind, j, op, p1, p2)| {
         let (row, t) = ((offset as i64 + j).max(0) as u32, (start as i64 + j).max(0) as u32);
         let seat = if kind == MARK_GLOBAL { 3 } else { voice };
         let rival = match kind {
-            MARK_CMD => rival_text(probe, PutAt::Row(seq, row), Writer::Cmd(op, p1),
+            MARK_CMD => rival_text(probe, PutAt::Row(seq, row), Writer::Cmd(op, p1, p2),
                                    &|x| matches!(*x, Source::Clip { seq: q, row: r, .. } if q == seq && r == row)),
             MARK_VEL => rival_text(probe, PutAt::Row(seq, row), Writer::Velocity,
                                    &|x| matches!(*x, Source::Velocity { seq: q, row: r, .. } if q == seq && r == row)),
-            _ => rival_text(probe, PutAt::Lane(seat, t), Writer::Cmd(op, p1), &|x| matches!(*x, Source::Lane { seat: q, .. } if q == seat)),
+            _ => rival_text(probe, PutAt::Lane(seat, t), Writer::Cmd(op, p1, p2), &|x| matches!(*x, Source::Lane { seat: q, .. } if q == seat)),
         }?;
         Some(rival_refusal(if kind == MARK_VEL { "velocity" } else { cmd_name(op) }, &rival))
     })
@@ -5318,7 +5443,7 @@ fn on_note_step(seq: u8, row: usize) -> bool {
 // too -- as a refusal message naming the rival.
 fn point_rival(s: &sidcore::Song, seq: u8, row: u32) -> Option<String> {
     use sidcore::compete::{Source, Writer};
-    rival_text(s, PutAt::Row(seq, row), Writer::Cmd(sidcore::cmds::BND, 0),
+    rival_text(s, PutAt::Row(seq, row), Writer::Cmd(sidcore::cmds::BND, 0, 0),
                &|x| matches!(*x, Source::Clip { seq: q, row: r, .. } if q == seq && r == row))
         .map(|r| rival_refusal("bend point", &r))
 }
@@ -5327,7 +5452,7 @@ fn point_rival(s: &sidcore::Song, seq: u8, row: u32) -> Option<String> {
 fn writer_text(s: &sidcore::Song, o: &sidcore::compete::On) -> String {
     use sidcore::compete::{Source, Writer};
     let what = match o.writer {
-        Writer::Cmd(op, _) => cmd_name(op).to_string(),
+        Writer::Cmd(op, ..) => cmd_name(op).to_string(),
         Writer::Velocity => "velocity".to_string(),
     };
     let clip = |v: usize, c: usize| s.arrangement.get(v).and_then(|a| a.get(c)).map_or(String::new(), |c| clip_label(c.seq, &c.name));
@@ -5950,6 +6075,7 @@ impl EnvStrip {
 
 
 
+
 /// Where a link on the Capacity page leads: an instrument on the lane slot that fills the table, a
 /// clip in the clip editor, or the song's own tempo on Settings.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -6299,6 +6425,7 @@ fn caps_part(ui: &mut egui::Ui, text: &str, to: Option<CapsGo>, col: Color32, li
         *go = Some(to);
     }
 }
+
 
 
 
@@ -7624,7 +7751,8 @@ fn mark_operands(op: u8, slot: usize, value: u8, (p1, p2): (u8, u8)) -> (u8, u8)
 // What an edit taking a command of kind `op` from `was` to `now` does to another of its kind standing
 // at `other`: each part the edit changed takes its new value and the rest stays the other's own --
 // an operand; a Vibrato's leg, depth and follows apart; a swing word's step count and each step's
-// frames. A VBC's curve row and an RPT's program change as the pair they are picked as.
+// frames; each of an NST's switches. A VBC's curve row and an RPT's program change as the pair they
+// are picked as.
 fn carry_change(op: u8, was: (u8, u8), now: (u8, u8), other: (u8, u8)) -> (u8, u8) {
     use sidcore::cmds;
     let pick = |w: u8, n: u8, o: u8| if n != w { n } else { o };
@@ -7644,12 +7772,16 @@ fn carry_change(op: u8, was: (u8, u8), now: (u8, u8), other: (u8, u8)) -> (u8, u
             swing_word(if nl != wl { nl } else { ol }, oo)
         }
         cmds::VIBRATO | cmds::RPT => if now != was { now } else { other },
+        cmds::NST => NST_ROWS.iter().fold(other, |o, r| {
+            let to = cmds::nst_switch(now, r.switch);
+            if to != cmds::nst_switch(was, r.switch) { cmds::nst_with(o, r.switch, to) } else { o }
+        }),
         _ => (pick(was.0, now.0, other.0), pick(was.1, now.1, other.1)),
     }
 }
 
 // The parts of a command of kind `op` as the gutter shows them, named; none for one picked from a
-// list (ARP, VBC, RPT).
+// list (ARP, VBC, RPT, NST).
 fn cmd_parts(op: u8) -> Vec<(CmdPart, String)> {
     use sidcore::cmds;
     match op {
@@ -7698,7 +7830,7 @@ fn with_part(part: CmdPart, v: i32, (p1, p2): (u8, u8)) -> (u8, u8) {
 
 // Whether an edit of a command of kind `op` can move several by as much: not a pick from a list.
 fn relative_kind(op: u8) -> bool {
-    !matches!(op, sidcore::cmds::ARP | sidcore::cmds::VIBRATO | sidcore::cmds::RPT)
+    !matches!(op, sidcore::cmds::ARP | sidcore::cmds::VIBRATO | sidcore::cmds::RPT | sidcore::cmds::NST)
 }
 
 // ...and `carry_change` under the gutter's relative: each part the edit changed moves by as much on
@@ -7778,6 +7910,7 @@ fn marker_text(ctype: u8, p1: u8, p2: u8) -> String {
         cmds::ADSR => format!("{p1:02X}/{p2:02X}"),
         cmds::AD | cmds::SR => format!("{p1:02X}"),
         cmds::VOLUME | cmds::FROUTE => format!("{p1:X}"),
+        cmds::NST => nst_text((p1, p2)),
         // The Vibrato as heard: its period, and its swing (a fixed add is read at A-4, marked @).
         cmds::VIBSET => format!("{}f {:.0}c{}", 2 * (p1 & 0x7f) as u32, vib_swing_cents(p1, p2),
                                 if p1 & 0x80 != 0 { "" } else { "@A4" }),
@@ -8267,6 +8400,7 @@ pub enum Msg {
     CopyNotWritten,
     KeyMoved,
     NoClip,
+    NoRange,
     // a file picked in the file window or dropped on the editor, and File > Export's
     NotLoaded,
     NotSaved,
@@ -8288,6 +8422,8 @@ pub enum Msg {
     OutputFailed,
     DriverRefused,
     DriverClosed,
+    // the USBSID-Pico asked for under Preferences > USBSID-Pico, refused or gone (`Editor::output_poll`)
+    BoardNotPlaying,
     InstanceNotStarted,
     // the window's OpenGL draws without the graphics card (main.rs, startup.rs)
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -8324,6 +8460,7 @@ impl Msg {
             Msg::CopyNotWritten => "R03",
             Msg::KeyMoved => "K01",
             Msg::NoClip => "K02",
+            Msg::NoRange => "K03",
             Msg::NotLoaded => "F01",
             Msg::NotSaved => "F02",
             Msg::NotExported => "F03",
@@ -8341,6 +8478,7 @@ impl Msg {
             Msg::OutputFailed => "D02",
             Msg::DriverRefused => "D03",
             Msg::DriverClosed => "D04",
+            Msg::BoardNotPlaying => "D05",
             Msg::InstanceNotStarted => "N01",
             Msg::SoftwareDrawing => "G01",
         }
@@ -11093,6 +11231,12 @@ pub struct Editor {
     piano_rows: [bool; 4],
     // The lane takes the clip editor's room, the timeline staying: Shift+F11 with the keys in it.
     piano_lane_fill: bool,
+    // The lane's rows a third of their height, the notes taking the room: the switch at the clip
+    // editor's foot.
+    piano_lanes_small: bool,
+    // The height the focused mark's editor took last pass, which it stands up over the keys by
+    // while the lanes are small.
+    piano_gutter_need: f32,
     // The lane's picker puts what it offers on this automation lane rather than in the clip.
     piano_pick_seat: Option<usize>,
     /// The instrument clipboard: Copy on a row fills it -- with every instrument picked -- and Paste
@@ -11200,6 +11344,12 @@ pub struct Editor {
     outputs_look: Option<std::sync::mpsc::Receiver<(Vec<String>, Option<String>)>>,
     output_picker: bool,
     output_seen: u32,
+    // The USBSID-Pico: what the last look at it found, the look under way and when it began, and the
+    // board output's state as the status bar last had its say on it.
+    board_look: Option<Result<(String, Vec<sidcore::usbsid::Chip>), sidcore::usbsid::Error>>,
+    board_looking: Option<std::sync::mpsc::Receiver<Result<(String, Vec<sidcore::usbsid::Chip>), sidcore::usbsid::Error>>>,
+    board_looked: f64,
+    board_seen: sidcore::BoardState,
     // Interface driver chosen with no driver picked yet, Windows audio playing on until one is; and
     // whether the status bar has told of the one being opened that does not answer.
     driver_due: bool,
@@ -12496,6 +12646,9 @@ impl Editor {
             piano_seen: None,
             piano_rows: [true, true, false, false],
             piano_lane_fill: false,
+            piano_lanes_small: false,
+            // a command of two operands, what most of them are
+            piano_gutter_need: 84.0,
             piano_pick_seat: None,
             clip_arm: None,
             paste_dest: None,
@@ -12539,6 +12692,10 @@ impl Editor {
             outputs_look: None,
             output_picker: false,
             output_seen: 0,
+            board_look: None,
+            board_looking: None,
+            board_looked: f64::NEG_INFINITY,
+            board_seen: sidcore::BoardState::Off,
             driver_due: false,
             driver_told: false,
             key_delay_shown: None,
@@ -12648,6 +12805,7 @@ impl Editor {
                 "clip_rows" => if let Ok(b) = v.parse::<u8>() {
                     self.piano_rows = std::array::from_fn(|i| b & (1 << i) != 0);
                 },
+                "clip_lanes_small" => self.piano_lanes_small = v == "1",
                 "scope_w" => self.scope_tail_w = v.parse().map_or(self.scope_tail_w, |x: f32| x.clamp(120.0, 720.0)),
                 "wave_h" => self.main_h = v.parse().map_or(self.main_h, |x: f32| x.clamp(40.0, 400.0)),
                 "table_w" => self.scope_col_w = v.parse().map_or(self.scope_col_w, |x: f32| x.clamp(160.0, 640.0)),
@@ -12712,6 +12870,7 @@ impl Editor {
         s += &format!("clip_rows {}\nclip_hear {}\nclip_shadows {}\nclip_arp {}\nclip_drums {}\nclip_follow {}\n",
                       self.piano_rows.iter().enumerate().fold(0u8, |b, (i, &on)| b | (on as u8) << i),
                       self.clip_hear as u8, self.clip_shadows as u8, self.clip_arp as u8, self.clip_drums as u8, self.clip_follow as u8);
+        s += &format!("clip_lanes_small {}\n", self.piano_lanes_small as u8);
         s += &format!("cmd_keep {}\n", self.cmd_keep as u8);
         let arp_view = match self.arp_view {
             ArpView::Offsets => "offsets",
@@ -15112,6 +15271,17 @@ impl Editor {
             self.say(Msg::DriverClosed, format!("{driver} does not answer, so nothing plays. Close SIDbase and start it again, and Windows audio plays"));
         }
         self.driver_told = silent.is_some();
+        // the USBSID-Pico refusing or going is a message that stays, and the board playing takes it away
+        let board = sidcore::board_state();
+        if board != self.board_seen {
+            match &board {
+                sidcore::BoardState::Failed(why) =>
+                    self.say(Msg::BoardNotPlaying, format!("The emulated chip plays: {why} (Preferences > USBSID-Pico)")),
+                sidcore::BoardState::Playing { .. } => self.worked(&[Msg::BoardNotPlaying]),
+                sidcore::BoardState::Off => {}
+            }
+            self.board_seen = board;
+        }
         let (out, opens) = sidcore::output();
         if opens == self.output_seen {
             return;
@@ -15382,6 +15552,19 @@ impl Editor {
         };
         let Some((a, b)) = stretch.filter(|s| s.0 < s.1) else {
             self.say(Msg::NoClip, "No clip to play: open one, pick one on the timeline, or put the playhead on one");
+            return;
+        };
+        self.rec_on = false;
+        sidcore::set_take_ready(false);
+        self.playhead = a as f64;
+        sidcore::play_stretch(a, b);
+    }
+
+    // Play the record range round and round (Shift+F3), as F3 plays a clip: from its start, and at its
+    // end back to its start, the locators left as they are; it records nothing either.
+    fn play_range(&mut self) {
+        let Some((a, b)) = sidcore::rec_range().filter(|r| r.0 < r.1) else {
+            self.say(Msg::NoRange, "No record range to play: Shift+drag above the ruler to set one");
             return;
         };
         self.rec_on = false;
@@ -15871,6 +16054,7 @@ impl Editor {
             // the transport's own, which a field holding the keys does not stop, as it stops their keys
             MidiTarget::PlayTop => self.play_top(),
             MidiTarget::PlayClip => self.play_clip(),
+            MidiTarget::PlayRange => self.play_range(),
             MidiTarget::ClipBack | MidiTarget::ClipNext | MidiTarget::LoopStart | MidiTarget::LoopEnd => self.clip_edge(t),
             MidiTarget::MarkerPrev | MidiTarget::MarkerNext | MidiTarget::Marker(_) => self.marker_jump(t),
             // the clipboard's events, which the reads of Ctrl+C, Ctrl+X and Ctrl+V hear once MIDI is
@@ -18483,8 +18667,8 @@ impl Editor {
             return Some(why.to_string());
         }
         let r = row as u32;
-        let p1 = self.cmd_start(c).0;
-        sidcore::with_song(|s| rival_text(s, PutAt::Row(seq, r), Writer::Cmd(c, p1),
+        let (p1, p2) = self.cmd_start(c);
+        sidcore::with_song(|s| rival_text(s, PutAt::Row(seq, r), Writer::Cmd(c, p1, p2),
             &|x| matches!(*x, Source::Clip { seq: q, row: w, .. } if q == seq && w == r))).flatten()
             .map(|why| rival_refusal(cmd_name(c), &why))
     }
@@ -18630,7 +18814,7 @@ impl Editor {
                 let (p1, p2) = if fresh { self.cmd_start(d) } else { (p1, p2) };
                 // not one that would compete with what runs on the step's tick
                 let r = row as u32;
-                if let Some(why) = sidcore::with_song(|s| rival_text(s, PutAt::Row(seq, r), sidcore::compete::Writer::Cmd(d, p1),
+                if let Some(why) = sidcore::with_song(|s| rival_text(s, PutAt::Row(seq, r), sidcore::compete::Writer::Cmd(d, p1, p2),
                     &|x| matches!(*x, sidcore::compete::Source::Clip { seq: q, row: w, .. } if q == seq && w == r))).flatten() {
                     self.say(Msg::Compete, rival_refusal(cmd_name(d), &why));
                     return;
@@ -18750,8 +18934,8 @@ impl Editor {
             return Some((Msg::NotOnLane, if seat == 3 { format!("The global lane takes no {}.", cmd_name(c)) }
                                          else { format!("A voice's automation lane takes no {}.", cmd_name(c)) }));
         }
-        let p1 = self.cmd_start(c).0;
-        sidcore::with_song(|s| rival_text(s, PutAt::Lane(seat, self.cur_tick), Writer::Cmd(c, p1),
+        let (p1, p2) = self.cmd_start(c);
+        sidcore::with_song(|s| rival_text(s, PutAt::Lane(seat, self.cur_tick), Writer::Cmd(c, p1, p2),
             &|x| matches!(*x, Source::Lane { seat: q, .. } if q == seat))).flatten()
             .map(|why| (Msg::Compete, rival_refusal(cmd_name(c), &why)))
     }
@@ -19446,7 +19630,7 @@ impl Editor {
         use InstrField as F;
         let mut rows = Vec::new();
         let Some((hr_allowed, arp_live)) = sidcore::with_song(|s| (s.params.hard_restart,
-            s.params.origin == sidcore::song::ORIGIN_SF2 && s.params.hr_window != 0 && s.params.low_raster == 0)) else { return rows };
+            sidcore::pack3::pulse_held(&s.params))) else { return rows };
         let gt = self.insp_gt.clone();
         // (label, field, range, hex, a switch)
         let row = |rows: &mut Vec<InspRow>, label: &str, f: F, range: (i32, i32), hex: bool, switch: bool| {
@@ -20113,11 +20297,11 @@ impl Editor {
     fn auto_group_drag(&mut self, raw: f64) {
         use sidcore::compete::{Source, Writer};
         let Some(g) = self.auto_group.as_ref() else { return };
-        let fits = |d: i32| g.evs.iter().all(|&(s, t, op, p1, _)| {
+        let fits = |d: i32| g.evs.iter().all(|&(s, t, op, p1, p2)| {
             let Ok(to) = u16::try_from(t as i32 + d) else { return false };
             // for a move, the picked ones have left their ticks
             let taken = g.base[s].iter().any(|e| e.0 as u16 == to && (g.copy || !g.evs.iter().any(|m| m.0 == s && m.1 == e.0 as u16)));
-            !taken && sidcore::with_song(|sg| rival_text(sg, PutAt::Lane(s, to as u32), Writer::Cmd(op, p1),
+            !taken && sidcore::with_song(|sg| rival_text(sg, PutAt::Lane(s, to as u32), Writer::Cmd(op, p1, p2),
                 &|x| matches!(*x, Source::Lane { seat: q, .. } if q == s))).flatten().is_none()
         });
         let want = (raw - g.off).round() as i32 - g.lead as i32;
@@ -20312,11 +20496,11 @@ impl Editor {
                     .any(|e| e.0 as u16 == tick && !(e.0 as u16 == held && e.1 == ct));
                 let v = value(frac);
                 // Nor onto a tick where it would compete with what runs there.
-                let p1 = if matches!(sidcore::cmds::shape(ctype), sidcore::cmds::Shape::Scalar { .. }) { v } else {
-                    self.auto_events[s].iter().find(|e| e.0 as u16 == held && e.1 == ct).map_or(0, |e| e.2)
+                let (p1, p2) = if matches!(sidcore::cmds::shape(ctype), sidcore::cmds::Shape::Scalar { .. }) { (v, 0) } else {
+                    self.auto_events[s].iter().find(|e| e.0 as u16 == held && e.1 == ct).map_or((0, 0), |e| (e.2, e.3))
                 };
                 let rival = (!taken && tick != held).then(|| sidcore::with_song(|sg| rival_text(sg, PutAt::Lane(s, tick as u32),
-                    sidcore::compete::Writer::Cmd(ct, p1), &|x| matches!(*x, sidcore::compete::Source::Lane { seat: q, .. } if q == s))).flatten()).flatten();
+                    sidcore::compete::Writer::Cmd(ct, p1, p2), &|x| matches!(*x, sidcore::compete::Source::Lane { seat: q, .. } if q == s))).flatten()).flatten();
                 let new_tick = if taken || rival.is_some() { held } else { tick };
                 if taken && tick != held {
                     self.say(Msg::LaneTickTaken, format!("Tick {tick} already holds an event on this lane."));
@@ -20413,7 +20597,7 @@ impl Editor {
                     _ => self.cmd_start(ctype),
                 };
                 // Not where it would compete with what runs on that tick.
-                if let Some(why) = sidcore::with_song(|sg| rival_text(sg, PutAt::Lane(seat, free as u32), sidcore::compete::Writer::Cmd(ctype, v),
+                if let Some(why) = sidcore::with_song(|sg| rival_text(sg, PutAt::Lane(seat, free as u32), sidcore::compete::Writer::Cmd(ctype, v, v2),
                     &|x| matches!(*x, sidcore::compete::Source::Lane { seat: q, .. } if q == seat))).flatten() {
                     self.say(Msg::Compete, rival_refusal(cmd_name(ctype), &why));
                     return;
@@ -20501,9 +20685,9 @@ impl Editor {
                 // would compete with what runs there; a value edited in place
                 // is no new rival.
                 use sidcore::compete::{writes, Source, Writer};
-                let old = self.auto_events[seat].iter().find(|e| e.1 == ctype && e.0 as u16 == tick).map_or(0, |e| e.2);
-                if nt != tick || writes(Writer::Cmd(ctype, p1)) != writes(Writer::Cmd(ctype, old)) {
-                    if let Some(why) = sidcore::with_song(|sg| rival_text(sg, PutAt::Lane(seat, nt as u32), Writer::Cmd(ctype, p1),
+                let old = self.auto_events[seat].iter().find(|e| e.1 == ctype && e.0 as u16 == tick).map_or((0, 0), |e| (e.2, e.3));
+                if nt != tick || writes(Writer::Cmd(ctype, p1, p2)) != writes(Writer::Cmd(ctype, old.0, old.1)) {
+                    if let Some(why) = sidcore::with_song(|sg| rival_text(sg, PutAt::Lane(seat, nt as u32), Writer::Cmd(ctype, p1, p2),
                         &|x| matches!(*x, Source::Lane { seat: q, .. } if q == seat))).flatten() {
                         self.say(Msg::Compete, rival_refusal(cmd_name(ctype), &why));
                         return;
@@ -20659,6 +20843,10 @@ impl Editor {
                     changed |= moved;
                     let _ = (field, sw, rel);
                 }
+                cmds::NST => if let Some(now) = nst_rows(ui, &pal(), (a, b), false) {
+                    (a, b) = now;
+                    changed = true;
+                },
                 _ => {
                     for (i, label) in cmds::params(ctype).iter().enumerate() {
                         ui.label(*label);
@@ -22454,15 +22642,17 @@ impl Editor {
                 self.hr_buf = r.has_focus().then_some(hx);
                 ui.end_row();
                 rows.label(ui, "HR window");
-                // What the two window frames do, as opposed to how long they are. Off (park) is
-                // the SIDbase window: control $08 and the voice's whole program frozen. On (run)
-                // masks the gate instead and keeps the program walking, which is what SF2 does --
-                // it matters most for the cutoff lane, a global resource whose sweep otherwise
-                // stalls two frames every time the filter voice re-gates. SF2 imports set it.
-                let hr_run = p.hr_window != 0;
-                let on = ui.add_enabled_ui(p.hard_restart, |ui| settings_switch(ui, "HR window", hr_run, "run program")).inner;
-                if on != hr_run {
-                    p.hr_window = on as u8;
+                // What the window's frames do, as opposed to how long they are. Stopped (park) is
+                // control $08, and the voice's own programs frozen. Running masks the
+                // gate instead and keeps them walking, and Pulse held is that but for the pulse, as
+                // SidFactory2's and SID-Wizard's players have it. The origin's own is kept as such
+                // (`pack3::hr_window_of`), so it goes with the origin.
+                let family = sidcore::pack3::family_of_origin(p.origin);
+                let code = |w| sidcore::pack3::hr_window_code(w, family);
+                let mut w = code(sidcore::pack3::hr_window_of(p.hr_window, family));
+                let windows = [(code(HrWindow::Stopped), "Stopped"), (code(HrWindow::Running), "Running"), (code(HrWindow::PulseHeld), "Pulse held")];
+                if ui.add_enabled_ui(p.hard_restart, |ui| law_seg(ui, "HR window", &mut w, &windows)).inner {
+                    p.hr_window = w;
                     changed = true;
                 }
                 ui.end_row();
@@ -22567,8 +22757,8 @@ impl Editor {
             .spacing([16.0, 8.0])
             .show(ui, |ui| {
                 rows.label(ui, "Origin");
-                // Whose rules the packer binds from (`pack3::family_of_origin`): `ORIGIN_NATIVE` and
-                // `ORIGIN_SW` follow CensorEd's, `ORIGIN_SF2` its own, and everything else
+                // Whose rules the packer binds from (`pack3::family_of_origin`): `ORIGIN_NATIVE`
+                // CensorEd's, `ORIGIN_SF2` and `ORIGIN_SW` their own, and everything else
                 // (`ORIGIN_SIDBASE` and `ORIGIN_UNSET` included) GoatTracker's. It selects more code
                 // paths in the packer than any other setting -- the pulse and effect order, the gate
                 // tick, the hard-restart pulse hold and the SID write order all hang off it. Unset is
@@ -23100,6 +23290,85 @@ impl Editor {
                 ui.end_row();
             });
         rows.close(grid.response.rect.bottom());
+
+        // A USBSID-Pico's chips: this computer's hardware, so kept in editor.txt with the sound above.
+        settings_head(ui, pal, "USBSID-Pico", "Real SID chips on USB.");
+        self.board_look_poll(ui.ctx());
+        let grid = egui::Grid::new("board_settings")
+            .num_columns(2)
+            .spacing([16.0, 8.0])
+            .show(ui, |ui| {
+                rows.label(ui, "Plays on");
+                let state = sidcore::board_state();
+                // the board's SIDs as it plays them, or as the last look found them
+                let sids = match (&state, &self.board_look) {
+                    (sidcore::BoardState::Playing { sids, .. }, _) | (_, Some(Ok((_, sids)))) => sids.clone(),
+                    _ => Vec::new(),
+                };
+                let asked = sidcore::board_sid().unwrap_or(0) as usize;
+                let labels: Vec<String> = std::iter::once("Emulation".to_owned())
+                    .chain((1..=sids.len().max(asked)).map(|i| format!("SID {i}")))
+                    .collect();
+                let names: Vec<&str> = labels.iter().map(String::as_str).collect();
+                let mut pick = asked;
+                ui.horizontal(|ui| {
+                    let seg = Segmented::new(&mut pick, &names).show(ui, pal);
+                    let says = match (&state, &self.board_look) {
+                        (sidcore::BoardState::Failed(e), _) => e.to_string(),
+                        (sidcore::BoardState::Playing { product, sids, .. }, _) | (_, Some(Ok((product, sids)))) => {
+                            format!("{product}: {}", sids.iter().map(|c| c.name()).collect::<Vec<_>>().join(", "))
+                        }
+                        (_, Some(Err(e))) => e.to_string(),
+                        _ => String::new(),
+                    };
+                    let _ = seg;
+                    ui.label(egui::RichText::new(says).color(pal.text_dim).size(egui_daw::ts(11.0)));
+                });
+                if pick != asked {
+                    sidcore::set_board_sid((pick > 0).then_some(pick as u8));
+                    prefs_save();
+                }
+                ui.end_row();
+                if matches!(state, sidcore::BoardState::Playing { .. }) {
+                    rows.label(ui, "Hear");
+                    let was = sidcore::hear_emulation() as usize;
+                    let mut hear = was;
+                    Segmented::new(&mut hear, &["The board", "The emulation"]).show(ui, pal);
+                    if hear != was {
+                        sidcore::set_hear_emulation(hear == 1);
+                    }
+                    ui.end_row();
+                }
+            });
+        rows.close(grid.response.rect.bottom());
+    }
+
+    // The board looked at on a thread when the page draws and the last look is three seconds old, so
+    // one plugged in or pulled out shows up; not while it plays, when the board output says what it
+    // has. A look takes the board for a moment and changes nothing on it.
+    fn board_look_poll(&mut self, ctx: &egui::Context) {
+        if let Some(rx) = &self.board_looking {
+            match rx.try_recv() {
+                Ok(found) => {
+                    self.board_look = Some(found);
+                    self.board_looking = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => self.board_looking = None,
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        let playing = matches!(sidcore::board_state(), sidcore::BoardState::Playing { .. });
+        if false || playing || self.board_looking.is_some() || self.now - self.board_looked < 3.0 {
+            return;
+        }
+        self.board_looked = self.now;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(sidcore::look_board());
+            ctx.request_repaint();
+        });
+        self.board_looking = Some(rx);
     }
 
     fn pat_clear_cell(&mut self) {
@@ -23206,7 +23475,7 @@ impl Editor {
             let seq = s.arrangement.get(self.cur_voice)?.get(ci)?.seq;
             cmds.chunks(3).enumerate().filter(|(_, c)| c[0] != 0).find_map(|(k, c)| {
                 let r = (row + k) as u32;
-                rival_text(s, PutAt::Row(seq, r), sidcore::compete::Writer::Cmd(c[0], c[1]),
+                rival_text(s, PutAt::Row(seq, r), sidcore::compete::Writer::Cmd(c[0], c[1], c[2]),
                            &|x| matches!(*x, sidcore::compete::Source::Clip { seq: q, row: w, .. } if q == seq && w == r))
                     .map(|why| rival_refusal(cmd_name(c[0]), &why))
             })
@@ -23340,6 +23609,7 @@ impl Editor {
         self.piano.lane_rows = lane_rows.len();
         self.piano.lane_labels = lane_rows.iter().map(|r| LANE_ROWS.iter().find(|x| x.0 == *r).map_or("", |x| x.1).to_string()).collect();
         self.piano.lane_fill = self.piano_lane_fill;
+        self.piano.lane_small = self.piano_lanes_small;
         // First time this clip opens, frame it: center the pitch range and fit the played window
         // to the panel width, so the clip fills the view instead of sitting in a corner.
         let mut refit = None;
@@ -23619,6 +23889,10 @@ impl Editor {
                 let (on, sw) = switch_row(&mut row, pal, self.piano_bends, "Pitch bends",
                     "Every note's bend line, for dots. Off: only the lines that bend.");
                 self.piano_bends = on;
+                row.add_space(egui_daw::ts(14.0));
+                let (small, small_sw) = switch_row(&mut row, pal, self.piano_lanes_small, "Small lanes",
+                    "The lanes under the notes a third as tall, the room going to the notes. Their box has no room for its row switches then.");
+                self.piano_lanes_small = small;
                 // The fit above guessed the grid from the panel's height, which misses the spacing
                 // under the header, and the layout settles over the frames after a clip opens: fit
                 // again whenever the grid the roll really drew changes height, until the composer
@@ -23862,10 +24136,10 @@ impl Editor {
                     self.piano_framed_for = None; // reopening frames the clip again, at the editor's zoom
                     self.close_tab(MidTab::Clip);
                 }
-                (edits, sw)
+                (edits, sw, small_sw)
             })
             .inner;
-        let (edits, bend_switch) = edits;
+        let (edits, bend_switch, small_switch) = edits;
         self.piano_ptr = ui.ctx().pointer_hover_pos().unwrap_or(egui::Pos2::ZERO);
         // What everything in the roll is, for the help lens. Read off what was drawn, so a
         // hint cannot point at a place the thing is not, and registered only while the lens
@@ -23909,6 +24183,7 @@ impl Editor {
                 self.hint(r, if left { "Grip: the note's start, its end staying put." } else { "Grip: the note's end." });
             }
             self.hint(bend_switch, "Pitch bends: every note's bend line, for dots. Off: only the lines that bend.");
+            self.hint(small_switch, "Small lanes: the lanes a third as tall, the room going to the notes.");
             for (id, r) in self.piano.point_rects().to_vec() {
                 // A dot of the song's own is a bend command on its step; one drawn from an imported
                 // glide or portamento is stored as that, and has no row of its own.
@@ -24323,9 +24598,11 @@ impl Editor {
     // have names and ranges (`cmds::params` / `param_range`, the same pair the automation editor
     // and the raw event table read).
     fn piano_gutter(&mut self, ui: &mut egui::Ui, pal: &egui_daw::Palette, seq: u8, offset: usize, played: usize) {
-        use sidcore::cmds;
         let g = self.piano.gutter_rect();
-        if g.width() < 20.0 || g.height() < 40.0 {
+        // small lanes leave the box too short for the rows' switches, and a step's editor stands up
+        // over the keys from the lanes' foot instead (below)
+        let small = self.piano_lanes_small && !self.piano_lane_fill;
+        if g.width() < 20.0 || (g.height() < 40.0 && !small) {
             return;
         }
         // The focused mark, as long as it still stands: the clip's command on the step, an
@@ -24343,10 +24620,40 @@ impl Editor {
         });
         // With nothing in hand the box holds the rows' switches: a "click a step" note, or a "+"
         // once one was clicked, would only repeat what a double-click on the lane already does.
-        let Some((step, kind, cmd, mark)) = held else {
-            self.piano_row_switches(ui, pal, g);
+        let Some(held) = held else {
+            if !small {
+                self.piano_row_switches(ui, pal, g);
+            }
             return;
         };
+        if !small {
+            self.piano_gutter_edit(ui, pal, g, seq, offset, played, held);
+            return;
+        }
+        // As tall as the editor took last pass, in an area of its own: the keyboard under it then
+        // takes none of its presses, as under a picker's list.
+        let top = (g.bottom() - self.piano_gutter_need).min(g.top()).max(self.piano.grid_rect().top());
+        let over = Rect::from_min_max(egui::pos2(g.left(), top), g.max);
+        let need = egui::Area::new(egui::Id::unique("piano_gutter_over")).order(egui::Order::Middle).fixed_pos(over.min)
+            .show(ui.ctx(), |ui| {
+                ui.painter().rect_filled(over, egui::CornerRadius::ZERO, pal.header);
+                ui.painter().line_segment([over.left_top(), over.right_top()], egui::Stroke::new(1.0, pal.line));
+                // the pass a taller editor first shows in, before it has the room, cut at the box
+                ui.set_clip_rect(over);
+                self.piano_gutter_edit(ui, pal, over, seq, offset, played, held)
+            })
+            .inner;
+        if (need - self.piano_gutter_need).abs() > 0.5 {
+            self.piano_gutter_need = need;
+            ui.ctx().request_repaint();
+        }
+    }
+
+    // The focused mark's own editor in `g`, from its top down; the height it took.
+    #[allow(clippy::too_many_arguments)]
+    fn piano_gutter_edit(&mut self, ui: &mut egui::Ui, pal: &egui_daw::Palette, g: Rect, seq: u8, offset: usize, played: usize,
+                         (step, kind, cmd, mark): (i64, u64, (u8, u8, u8), u64)) -> f32 {
+        use sidcore::cmds;
         let row = offset + step.max(0) as usize;
         let seat = seat_tick(self.piano_open, kind, step.max(0) as usize);
         let mut y = g.top() + 3.0;
@@ -24382,6 +24689,7 @@ impl Editor {
         let arp = kind != MARK_VEL && op == cmds::ARP;   // its one operand picked by name, below
         let vbc = kind != MARK_VEL && op == cmds::VIBRATO;   // both picked on its curve, below
         let rpt = kind != MARK_VEL && op == cmds::RPT;   // both picked on the program as drawn, below
+        let nst = kind != MARK_VEL && op == cmds::NST;   // both as the four switches they are, below
         let bnd = kind != MARK_VEL && op == cmds::BND;   // its semitones signed, below
         let vib = kind != MARK_VEL && op == cmds::VIBSET;   // its leg beside the switch its top bit is, below
         let swg = kind != MARK_VEL && op == cmds::SWING;   // its word as the cycle it plays, below
@@ -24390,7 +24698,7 @@ impl Editor {
         let span = (self.piano.grid_rect().top(), g.bottom());
         if kind == MARK_VEL {
             fields.push(("velocity", p1, 1, 15));
-        } else if !arp && !vbc && !rpt && !bnd && !vib && !swg {
+        } else if !arp && !vbc && !rpt && !bnd && !vib && !swg && !nst {
             for (i, lbl) in cmds::params(op).iter().enumerate() {
                 let (lo, hi) = sidcore::with_song(|s| s.operand_range(op, i, (p1, p2)))
                     .unwrap_or_else(|| cmds::param_range(op, i));
@@ -24414,7 +24722,8 @@ impl Editor {
             } else {
                 field = data_drag(field, hi as u32);
             }
-            if ui.put(cell(17.0), field).changed() {
+            let fr = cell(17.0);
+            if ui.put(fr, field).changed() {
                 out[i] = v as u8;
                 changed = true;
             }
@@ -24520,6 +24829,14 @@ impl Editor {
                 changed = true;
             }
         }
+        if nst {
+            let lr = cell(11.0);
+            ui.painter().text(lr.left_center(), egui::Align2::LEFT_CENTER, "switches", egui_daw::prop(8.5), pal.text_dim);
+            if let Some((a, b)) = nst_cmd_picker(ui, pal, cell(17.0), span, (p1, p2)) {
+                out = vec![a, b];
+                changed = true;
+            }
+        }
         // Under the fields of several picked of a kind: relative, the edit moving each by as much.
         let several = if kind == MARK_VEL {
             vel_steps(self.piano.lane_selection(), step.max(0) as usize, played).len() > 1
@@ -24547,6 +24864,7 @@ impl Editor {
                 }
             }
         }
+        y - g.top()
     }
 
     // The marks an edit of lane mark `id` goes to that hold a command of kind `op`: every one picked
@@ -24694,7 +25012,7 @@ impl Editor {
             for &r in rows {
                 let w = r as u32;
                 if !keep || pr_get_cmd(s, seq, r).is_none_or(|x| x.0 == 0) {
-                    match rival_text(s, PutAt::Row(seq, w), Writer::Cmd(c, p1), &|x| matches!(*x, Source::Clip { seq: q, row, .. } if q == seq && row == w)) {
+                    match rival_text(s, PutAt::Row(seq, w), Writer::Cmd(c, p1, p2), &|x| matches!(*x, Source::Clip { seq: q, row, .. } if q == seq && row == w)) {
                         Some(why) => rival = rival.or(Some(why)),
                         None => {
                             st.set(MARK_CMD, 0, 0, r as i64, Some((c, p1, p2)));
@@ -24725,7 +25043,7 @@ impl Editor {
                     left = Some((n + 1, left.map_or(why, |l| l.1)));
                     continue;
                 }
-                match at.iter().find_map(|&(q, t)| rival_text(s, PutAt::Lane(q, t as u32), Writer::Cmd(c, p1), &|_| false)) {
+                match at.iter().find_map(|&(q, t)| rival_text(s, PutAt::Lane(q, t as u32), Writer::Cmd(c, p1, p2), &|_| false)) {
                     Some(why) => rival = rival.or(Some(why)),
                     None => {
                         for &(q, t) in &at {
@@ -25328,7 +25646,10 @@ impl Editor {
             .filter_map(|&c| match sidcore::with_song(|s| s.cmd_unavailable(c)).flatten() {
                 Some(why) => Some((c, why.to_string())),
                 None if !many.is_empty() => None,
-                None => rival(Writer::Cmd(c, self.cmd_start(c).0)).map(|r| (c, rival_refusal(cmd_name(c), &r))),
+                None => {
+                    let (p1, p2) = self.cmd_start(c);
+                    rival(Writer::Cmd(c, p1, p2)).map(|r| (c, rival_refusal(cmd_name(c), &r)))
+                }
             })
             .collect();
         let occupied = if many.is_empty() { cur != 0 } else { sidcore::with_song(|s| many.iter().any(|&r| pr_get_cmd(s, seq, r).is_some_and(|c| c.0 != 0))).unwrap_or(false) };
@@ -25659,6 +25980,22 @@ impl Editor {
                 self.playhead = t;
                 sidcore::seek(t as u32);
                 sidcore::play();
+            }
+            // The loop's points on the ruler, as on the timeline's: live, one undo step on release,
+            // and set or moved, the loop is on.
+            PE::SetLoop { start, repeat, end } => {
+                let a = start.max(0.0).round() as u32;
+                let b = (end.round() as u32).max(a + 1);
+                let r = (repeat.round() as u32).clamp(a, b);
+                let (oa, or, ob, on) = sidcore::loop_range();
+                sidcore::set_loop(a, r, b, on || (a, r, b) != (oa, or, ob));
+                self.cycle_commit = true;
+            }
+            PE::ToggleLoop => toggle_loop(),
+            // the timeline's ruler menu, which is drawn before this pane is: it opens on the next pass
+            PE::RulerMenu { at } => {
+                self.ruler_menu = Some((at.round().max(0.0) as u32, true));
+                ctx.request_repaint();
             }
             // A mark of an automation lane (MARK_LANE, MARK_GLOBAL) is edited the way the clip's
             // own are, and the edit goes to the lane: the clip's pattern never holds it. A velocity
@@ -26171,7 +26508,7 @@ impl Editor {
                                     sidcore::edit_live(move |s| {
                                         let from = (offset..row).rev().find_map(|r| pr_get(s, seq, r).map(|x| x[0]).filter(|&n| is_pitch(n))).or(before);
                                         if let Some(a) = from {
-                                            let rate = glide_rate(s, a, orig[0], k, sidcore::staged_fx_tick0());
+                                            let rate = glide_rate(s, a, orig[0], k);
                                             set_glide_rate(s, seq, row, rate);
                                         }
                                     });
@@ -30687,16 +31024,20 @@ impl Editor {
 
         let _ = gr;
         let ng = g as u8;
-        // The packer clamps the lead to the tick it has to fit inside, so show the clamped value here
-        // rather than let a composer wonder why 15 sounds like 4.
+        // The packer clamps the lead to the tick it has to fit inside, and SID-Wizard's rules to two
+        // frames, so show the clamped value here rather than let a composer wonder why 15 sounds
+        // like 4.
         let tick = p.map_or(0, |q| q.speed);
+        let own = p.is_some_and(|q| sidcore::pack3::lead_is_the_coming_notes(sidcore::pack3::family_of_origin(q.origin)));
         ui.label(
             egui::RichText::new(if ng == 0 {
                 "Auto -- the voice's own lead".to_string()
             } else if tick > 1 && ng > tick - 1 {
                 format!("{ng} frames, clamped to {} by the tick", tick - 1)
+            } else if own && ng > 2 {
+                format!("{ng} frames, clamped to 2 by SID-Wizard's rules")
             } else {
-                format!("{ng} frames before the note")
+                format!("{ng} frame{} before {}", if ng == 1 { "" } else { "s" }, if own { "its own notes" } else { "the note" })
             })
             .color(pal.text_dim)
             .size(egui_daw::ts(10.0)),
@@ -30731,9 +31072,7 @@ impl Editor {
 
         // The one control here the song's player options can make inert, so it dims and says what
         // it needs.
-        let arp_live = p.map_or(false, |q| {
-            q.origin == sidcore::song::ORIGIN_SF2 && q.hr_window != 0 && q.low_raster == 0
-        });
+        let arp_live = p.map_or(false, |q| sidcore::pack3::pulse_held(&q));
         let mut narp = arp == 1;
         ui.add_enabled_ui(arp_live, |ui| {
             narp = row(
@@ -30746,8 +31085,7 @@ impl Editor {
             if !arp_live {
                 ui.label(
                     egui::RichText::new(
-                        "needs SidFactory2 origin, a running hard-restart window, and low \
-                         rastertime off",
+                        "needs HR window: Pulse held, and low rastertime off",
                     )
                     .color(pal.text_dim)
                     .size(egui_daw::ts(10.0)),
@@ -34632,6 +34970,22 @@ impl Editor {
         }
     }
 
+    // File > Revert to Latest Save: the song as its file holds it, its own listening state with it, in
+    // place of the open one as a step of the history (`sidcore::revert_file`). The view stays, as an
+    // undo leaves it.
+    fn revert_song(&mut self) {
+        let Some(path) = self.song_path.clone() else { return };
+        match sidcore::revert_file(&path) {
+            Ok(()) => {
+                self.apply_song_ui();
+                self.selected.clear();
+                self.drag = None;
+                self.worked(&TAKEN_IN);
+            }
+            Err(e) => self.say(Msg::SongNotOpened, format!("{}: {e}", path.display())),
+        }
+    }
+
     fn new_project(&mut self, form: NewSong) {
         let mut song = sidcore::Song::new_project();
         form.apply(&mut song.params);
@@ -35190,7 +35544,7 @@ impl Editor {
             self.midi_kept.insert(pick.path.clone(), (m.parts.iter().map(|p| p.name.clone()).collect(), pick.midi.clone()));
         }
         let gt = peek.format == sidcore::import::Format::Gt;
-        let opts = sidcore::import::Options { subtune: pick.subtune, multiplier: gt.then_some(pick.multispeed), goc_filt_stop: false };
+        let opts = sidcore::import::Options { subtune: pick.subtune, multiplier: gt.then_some(pick.multispeed) };
         let made = if peek.format == sidcore::import::Format::Midi {
             sidcore::import::midi::import(&pick.raw, &pick.midi)
         } else {
@@ -35562,13 +35916,14 @@ impl Editor {
                 self.save_project();
             }
 
-            // Transport: Space and F2 toggle play/pause, F1 plays from the top and F3 plays the clip
-            // round and round, as they ship. On start from stopped, play from where the playhead
+            // Transport: Space and F2 toggle play/pause, F1 plays from the top, F3 plays the clip round
+            // and round and Shift+F3 the record range, as they ship. On start from stopped, play from where the playhead
             // stands -- the cursor row in Retro -- as the Play button does: the clip buttons and
             // Ctrl+arrows are how the playhead goes to a clip.
             // Guarded above so it never fires in a text field. self.view_mode is last frame's (the
             // Segmented updates later in draw).
-            let (space, top, clip) = ctx.input(|i| (keys::hit(i, MidiTarget::Play), keys::hit(i, MidiTarget::PlayTop), keys::hit(i, MidiTarget::PlayClip)));
+            let (space, top, clip, range) = ctx.input(|i| (keys::hit(i, MidiTarget::Play), keys::hit(i, MidiTarget::PlayTop), keys::hit(i, MidiTarget::PlayClip),
+                                                           keys::hit(i, MidiTarget::PlayRange)));
             // Space in the history window too: a step was just clicked there, which took the focus
             let space = space || acts.contains(&HistAct::Play);
             if space {
@@ -35588,6 +35943,9 @@ impl Editor {
             }
             if clip {
                 self.play_clip();
+            }
+            if range {
+                self.play_range();
             }
             // The rest of the transport and each voice's L and R ship with no key: one given them on the
             // Input tab sets off what their MIDI button does. The play-along voices' L, R, M and S
@@ -35895,6 +36253,13 @@ impl Editor {
                     self.dialog = Some(PendingDialog::SaveAs);
                     ui.close();
                 }
+                // as one step of the history, so it asks nothing: an undo takes the changes back
+                let why = if self.song_path.is_none() { Some("The song has no file yet.") } else if !sidcore::dirty() { Some("No changes since the last save.") } else { None };
+                let r = ui.add_enabled(why.is_none(), egui::Button::new("Revert to Latest Save")).on_disabled_hover_text(why.unwrap_or_default());
+                if r.clicked() {
+                    self.revert_song();
+                    ui.close();
+                }
                 if item(ui, "Export...") {
                     self.open_export();
                     ui.close();
@@ -35906,6 +36271,11 @@ impl Editor {
                 }
                 if item(ui, "Save all instruments...") {
                     self.dialog = Some(PendingDialog::SaveInstruments(None));
+                    ui.close();
+                }
+                // the window's own close, so changes not saved ask first as they do there
+                if item(ui, "Quit") {
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
                     ui.close();
                 }
             });
@@ -36866,9 +37236,7 @@ impl Editor {
                     let a = start.max(0.0) as u32;
                     let b = (end.max(start + 1.0)) as u32;
                     let r = (repeat as u32).clamp(a, b);
-                    // a loop whose points are set is the loop wanted: it goes on -- when
-                    // they move, since a press that has not moved one reports them too, and a double-click's
-                    // first press would undo the band's switch
+                    // a loop whose points are moved is the loop wanted: it goes on
                     let (oa, or, ob, on) = sidcore::loop_range();
                     sidcore::set_loop(a, r, b, on || (a, r, b) != (oa, or, ob)); // live (persisted on save); one undo step on release
                     self.cycle_commit = true;
@@ -37040,13 +37408,12 @@ impl Editor {
                     self.begin_drag(id, DragKind::Resize);
                     let Some(d) = self.drag.as_ref() else { continue };
                     // Every clip the drag carries moves the grabbed one's edge as far: its start with
-                    // its end held, or its end -- held back where one of them would go under a step,
-                    // past the 255 a clip holds or before the song's start, so they keep in step.
+                    // its end held, or its end -- held back where one of them would go under a step
+                    // or before the song's start, so they keep in step.
                     let lo = d.group.iter().map(|g| g.3).fold(f64::INFINITY, f64::min);
-                    let hi = d.group.iter().map(|g| g.3).fold(0.0, f64::max);
                     let first = d.group.iter().map(|g| g.1).fold(f64::INFINITY, f64::min);
-                    let ds = (start - d.orig_start).clamp((-first).max(hi - 255.0), lo - 1.0);
-                    let de = (start + len - d.orig_start - d.orig_len).clamp(1.0 - lo, 255.0 - hi);
+                    let ds = (start - d.orig_start).clamp(-first, lo - 1.0);
+                    let de = (start + len - d.orig_start - d.orig_len).max(1.0 - lo);
                     let group = d.group.clone();
                     for (cid, st, _, l) in group {
                         if let Some(c) = self.clips.iter_mut().find(|c| c.id == cid) {

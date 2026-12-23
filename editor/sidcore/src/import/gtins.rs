@@ -67,7 +67,7 @@ fn latin1_bytes(name: &str) -> Vec<u8> {
 // The instrument a one-note song's note plays, through the song importer, whatever number the
 // importer gave it.
 fn played(sng: &[u8]) -> Result<InstrData, String> {
-    let (v, _) = super::gt::import(sng, 0, None, false).map_err(|e| format!("the GoatTracker import refused it: {e}"))?;
+    let (v, _) = super::gt::import(sng, 0, None).map_err(|e| format!("the GoatTracker import refused it: {e}"))?;
     let save: SaveFile = serde_json::from_value(v).map_err(|e| format!("the GoatTracker import wrote no song: {e}"))?;
     let song = Song::from_save(save);
     let i = song.arrangement[0].iter()
@@ -80,9 +80,7 @@ fn played(sng: &[u8]) -> Result<InstrData, String> {
 }
 
 // The one-note GoatTracker song an instrument plays in: voice 1 plays C-4 on it and rests for ever
-// after, voices 2 and 3 rest, and all three loop on the rest. A note with no restart after the loop
-// point runs "for ever" to the importer (`gt` `reach_caps`), so no program is cut short to what one
-// note length would reach.
+// after, voices 2 and 3 rest, and all three loop on the rest.
 fn one_note_song(rec: [u8; 9], name: &[u8], tables: &[(Vec<u8>, Vec<u8>)]) -> Vec<u8> {
     let mut s = b"GTS5".to_vec();
     s.extend([0u8; 96]); // song name, author, copyright

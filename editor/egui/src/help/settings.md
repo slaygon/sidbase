@@ -78,7 +78,7 @@ The SID's one volume, 0 to 15, for all three voices. The filter mode, which shar
 
 Which voice's cutoff program drives the filter: 1 to 3, or 4 for the song's global automation lane.
 
-It counts only under the **Filter rule** *The owner voice seizes it* - CensorEd's, the default for CensorEd and SID-Wizard songs. There only this voice can start a cutoff program, and at 4 none can: the global lane's **CTO** commands own the cutoff. Under the other rules any voice with a cutoff program takes the filter.
+It counts only under the **Filter rule** *The owner voice seizes it* - CensorEd's, the default for CensorEd songs. There only this voice can start a cutoff program, and at 4 none can: the global lane's **CTO** commands own the cutoff. Under the other rules any voice with a cutoff program takes the filter.
 
 ### SID model
 
@@ -92,7 +92,7 @@ On, the song plays until the last clip on its longest voice ends, then every voi
 
 Off, each voice starts over at its first clip when its own clips run out, so voices of different lengths drift apart - right for a short clip repeating under a longer song. GoatTracker, SidFactory2 and SID-Wizard play songs this way.
 
-With the locators on, their points win either way: every voice plays to the locator end point, a voice out of clips ringing on, and goes back to the locator loop point with the others. The export plays the same, starting at the locator start point: what comes before it is left out, a note ringing into it too, and the tempo, swing, volume and filter in force there are carried in. With the locators off, the export plays the whole song.
+With the locators on, their points win either way: every voice plays to the locator end point, a voice out of clips ringing on, and goes back to the locator loop point with the others. The export starts at the locator start point and sounds as the editor does when you play from there: the tempo, the filter and any sweep still running are as the song has them by then, and a note ringing into it is let go. With the locators off, the export plays the whole song.
 
 On for a new song; songs saved before the setting, and imports, start off.
 
@@ -101,7 +101,7 @@ On for a new song; songs saved before the setting, and imports, start off.
 | off | - | - |
 | on | 0 to about 60 | - |
 
-The bytes are the empty steps a voice that ends early plays to the end - none where every voice ends together. A locator start point past the top adds about 30 to 50, to set up what is in force there.
+The bytes are the empty steps a voice that ends early plays to the end - none where every voice ends together. A locator start point past the top adds about 25 to 70, for what the song is in the middle of there.
 
 ## Hard restart
 
@@ -130,15 +130,17 @@ The trackers' conventions: `0F00` standard, `FF00` Jeff, `0FF0` Randall and Jamm
 
 What the window does to the voice.
 
-- *Off* - parks the voice on control `$08`, the test bit, which stops its oscillator; its waveform, pitch and pulse programs and its effect pause until the note. The cutoff program runs on.
-- *On* (**run program**) - masks the gate off and keeps the programs running, as SidFactory2's driver does. SidFactory2 imports set it.
+- *Stopped* - parks the voice on control `$08`, the test bit, which stops its oscillator; its waveform, pitch and pulse programs and its effect pause until the note. The cutoff program runs on.
+- *Running* - the gate goes off, and the programs run on into the note, as GoatTracker's do.
+- *Pulse held* - as *Running*, but the pulse program waits for the note, as SidFactory2's and SID-Wizard's do. One that an `NST` keeps running goes on from where it waited.
 
 Audible on instruments whose whole sound is one frame.
 
 | HR window | Bytes | Cycles |
 |---|---|---|
-| Off | - | - |
-| On (run program) | -17 | about +6 |
+| Stopped | - | - |
+| Running | about -20 | about +10 |
+| Pulse held | -17 to +5 | about the same |
 
 Running the programs costs a few cycles a frame on average, up to about 250 where they are busy in the window.
 
@@ -149,7 +151,7 @@ The order a hard-restarted note's start writes the envelope and the gate, which 
 - *Delay-bug safe* - sustain and release after the gate, so the envelope starts at once: Cadaver's order, and CensorEd's.
 - *Envelope first* - the envelope before the gate, which can engage the delay: SidFactory2's, GoatTracker's normal player's and SID-Wizard's.
 - *Gate first* - the gate, then the envelope: GoatTracker's alternative player, which GoatTracker picks for an **HR ADSR** of `F000` or more.
-- *Origin* - envelope first for SIDbase, GoatTracker and SidFactory2 songs (gate first for the first two at `F000` or more), delay-bug safe for every other song.
+- *Origin* - envelope first. A SIDbase or GoatTracker song with an **HR ADSR** of `F000` or more is gate first, and a CensorEd song delay-bug safe.
 
 | SID write order | Bytes | Cycles |
 |---|---|---|
@@ -205,20 +207,21 @@ A player option changes the **player**: the preview is re-assembled around anoth
 
 ### Origin
 
-Where the song came from, which picks the player whose rules apply: the pulse and effect order, the frame a gate change lands on, what the hard-restart window holds and the SID write order hang off it, and so does every option below left at its default. An older file with no origin gets one from what it contains when opened, and keeps the filter rule it was made under.
+Where the song came from, which picks the player whose rules apply: the pulse and effect order, the frame a gate change lands on, what the hard-restart window holds and the SID write order hang off it, and so does every option below left at its default. An older file with no origin gets one from what it contains when opened, and keeps the filter rule it was made under. One saved as SID-Wizard's before it had rules of its own opens as CensorEd's, whose rules it had.
 
 - *SIDbase* - a song made here (**File > New**), a filter program routing the voices its own **V1 V2 V3** pick.
 - *CensorEd* - a CensorEd 1.6 or 1.7 song, or one made here before SIDbase had its own origin. CensorEd's compatibility rules - the vibrato offset and the tick-frame skip - which the fused glide rule needs too.
 - *GoatTracker* - no pulse step on a tick's gatetimer frame, and the effects run on the frame a voice reads its next note, in GoatTracker's full order.
 - *SidFactory2* - driver 11's rules: the pulse program walks on the frame a voice reads its next note, a gate change lands the frame after its tick, and the hard-restart window holds the pulse.
-- *SID-Wizard* - CensorEd's rules, since it doesn't have its own here yet.
+- *SID-Wizard* - the pulse and the effects run on every frame, a gate change lands on its tick, and the hard-restart window holds the pulse. A tied or sliding note's new pitch comes a frame after its tick. An instrument's **Gate lead** is for its own notes, 1 frame or 2. Where notes start together voice 1 gets the filter, not voice 3, and an instrument with no pulse program keeps the pulse width its voice had.
 
 | Origin | Bytes | Cycles |
 |---|---|---|
 | SIDbase | - | - |
 | GoatTracker | about -15 | about -4 |
-| CensorEd, SID-Wizard | about +40 | about +55 |
+| CensorEd | about +40 | about +55 |
 | SidFactory2 | about +130 | about +35 |
+| SID-Wizard | about +50 | about +15 |
 
 Each against the same song as a SIDbase song. A song made under one origin can be refused under another.
 
@@ -227,9 +230,9 @@ Each against the same song as a SIDbase song. A song made under one origin can b
 Which voice drives the one filter.
 
 - *The owner voice seizes it* - only the **Filter voice** can start a cutoff program. CensorEd's rule.
-- *Any voice seizes it* - any voice with a cutoff program takes the filter, and the routing stays as the last program left it. SidFactory2's rule.
+- *Any voice seizes it* - any voice with a cutoff program takes the filter, and the routing stays as the last program left it. SidFactory2's and SID-Wizard's rule, under which each instrument's **Routes filter** switch puts its own voice through.
 - *Any voice, routing per program* - as above, but each program's rows hold their own routing, set by the **V1 V2 V3** beside a filter program in the instrument's lanes; a new filter program starts on low pass routed to V1. GoatTracker's rule.
-- *The origin's default* - routing per program for SIDbase and GoatTracker, the owner voice for CensorEd and SID-Wizard, any voice for SidFactory2.
+- *The origin's default* - routing per program for SIDbase and GoatTracker, the owner voice for CensorEd, any voice for SidFactory2 and SID-Wizard.
 
 | Filter rule | Bytes | Cycles |
 |---|---|---|
@@ -264,7 +267,7 @@ How finely a filter curve sets the cutoff.
 
 - *11 bits* - all the chip's bits, so a curve plays where it is drawn, between an 8-bit table's steps.
 - *8 bits* - the top eight bits, as GoatTracker's player writes them.
-- *Origin* - 11 bits for SIDbase and SidFactory2 songs, 8 for the rest.
+- *Origin* - 11 bits for SIDbase, SidFactory2 and SID-Wizard songs, 8 for the rest.
 
 Filter tables, the Filter panel's sweep and **CTO** are 8 bits either way, and **Low rastertime**, on the **Export** page, takes the song to 8 bits.
 
@@ -344,8 +347,8 @@ Its code takes the place of *Off*'s bend and slide code, so the player grows lit
 Whether a Vibrato with an odd Rate swings evenly about the note; an even Rate always does.
 
 - *On* - an odd leg takes a half step first, as SidFactory2's does.
-- *Off* - an odd leg swings one step low, as GoatTracker's does.
-- *Origin* - off for SIDbase and GoatTracker songs, on for CensorEd, SID-Wizard and SidFactory2 songs, so imports sound as they did in their own tracker.
+- *Off* - an odd leg swings one step low, as GoatTracker's and SID-Wizard's do.
+- *Origin* - off for SIDbase, GoatTracker and SID-Wizard songs, on for CensorEd and SidFactory2 songs, so imports sound as they did in their own tracker.
 
 | Vibrato centring | Bytes | Cycles |
 |---|---|---|

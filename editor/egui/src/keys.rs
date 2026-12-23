@@ -123,6 +123,7 @@ pub static SECTIONS: &[Section] = &[
         a(T::Play, "play", "Play / Pause", &[k(K::Space), k(K::F2)], ALL),
         a(T::PlayTop, "play_top", "play from the top", &[k(K::F1)], ALL),
         a(T::PlayClip, "play_clip", "play the clip, round and round", &[k(K::F3)], ALL),
+        a(T::PlayRange, "play_range", "play the record range, round and round", &[shift(K::F3)], ALL),
         a(T::Stop, "stop", "Stop", &[], ALL),
         a(T::ToStart, "to_start", "Rewind to start", &[], ALL),
         a(T::ClipBack, "clip_back", "to the clip's start, or the one before", &[ctrl(K::ArrowLeft)], TL | CLIP),

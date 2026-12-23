@@ -39,7 +39,7 @@ What each opcode does is on the [Commands](commands.md) page.
 
 A lane's columns are typed into as the command's are - see [The Tracker pattern editor](keyboard.md#the-tracker-pattern-editor). The list beside a lane's type cell has only what that lane takes:
 
-- a voice's lane: **MRK**, **ADS**, **CTO**, **AD.**, **SR.**, **FX.**, **RPT**, **VIB** and **ARP**
+- a voice's lane: **MRK**, **ADS**, **CTO**, **AD.**, **SR.**, **FX.**, **RPT**, **VIB**, **ARP** and **NST**
 - the global lane: **TMP**, **VOL**, **FLT**, **SWG** and **CTO**
 
 **AUTOMATION** comes on by itself with a song that has events on its lanes.

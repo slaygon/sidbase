@@ -18,8 +18,8 @@ SID Factory II and SID-Wizard can be imported to go on working on them here.
 
 * **macOs**:
   - Terminal: `curl -fsSL https://sidbase.music/install.sh | sh`
-  - Package: https://sidbase.music/download/sidbase-0.6.6.dmg
-* **Windows**: https://sidbase.music/download/sidbase-0.6.6-windows-amd64.exe
+  - Package: https://sidbase.music/download/sidbase-0.7.0.dmg
+* **Windows**: https://sidbase.music/download/sidbase-0.7.0-windows-amd64.exe
 * **Linux**: `curl -fsSL https://sidbase.music/install.sh | sh`
 
 ## Building
@@ -79,6 +79,22 @@ Cheerleader: Erika 'ziona' Wittmann.
 SIDbase uses reSIDfp by Antti S. Lankila and Leandro Nini, based on reSID by Dag Lem.
 
 ## Changes
+
+Changes in 0.7.0:
+
+- New CMD available; NST (note start) - It allows you to toggle hard restart and re-attack of the instrument on/off, as well as leaving pulse/filter walkers running on new notes
+- SID-Wizard imports are now much more accurate. They also use the new NST command where possible. SIDbase also got a new SID-Wizard Origin
+- GoatTracker 2 and SidFactory II imports are now more accurate as well
+- Improved seek accuracy in the editor (and export to .sid where locators do not start at 0)
+- The automation lane view in the Clip Editor can now be resized with a toggle
+- File>Revert to Latest Save will load the latest version on disk of a project
+- By popular demand, you also got a File>Quit menu option :)
+- Weird maximum size pattern no longer weird
+- New instruments now set the test bit ($09)
+- When stopping a song, it actually stops entirely now - No more leaking arps, most notably on 6581
+- You can now use the recording markers as playback loop points. Use Shift-F3 to play that region
+- You can now set the loop markers in the Clip Editor as well
+- USBSID-Pico support (multi-SID support will arrive in 0.8.0)
 
 Changes in 0.6.6:
 

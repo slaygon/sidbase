@@ -17,6 +17,7 @@
 
 use egui::{Color32, CornerRadius, FontId, Pos2, Rect, Sense, Stroke, Ui, pos2, vec2};
 
+use crate::clip_lane::{LoopGrab, LoopHold};
 use crate::fan::{Fan, FanCfg, FanEntry};
 use crate::theme::Palette;
 
@@ -216,6 +217,15 @@ pub enum PianoEdit {
     /// Double click on the ruler: start playback from this absolute beat, as a double click on the
     /// timeline's ruler does. The presses before it have already scrubbed there.
     PlayFrom { tick: f64 },
+    /// A loop point, or the band between them, dragged on the ruler's upper half, as on the
+    /// timeline's (`loop_marks`): all three points (start, loop-back, end), in ticks from the song's
+    /// start, each time one of them moves.
+    SetLoop { start: f64, repeat: f64, end: f64 },
+    /// Double click on the loop's band: switch it on or off.
+    ToggleLoop,
+    /// The ruler was right-clicked, `at` the tick there, on the grid as a loop point lands: what it
+    /// offers is the caller's, at the pointer.
+    RulerMenu { at: f64 },
     /// A lane mark was dragged to a new value on its own axis.
     SetMark { id: u64, value: u8 },
     /// Lane marks dragged sideways -- from anywhere on one but its operand rows and its remove
@@ -383,6 +393,7 @@ pub struct PianoRoll {
     shadow_click: Option<(u64, f64, u64)>,
     panning: bool,   // a middle-mouse pan drag is in progress
     scrubbing: bool, // a primary-drag that started in the ruler is seeking
+    loop_drag: Option<LoopHold>, // a press on the loop's points or band, held
     lane_drag: Option<u64>,        // mark locked at the start of a value-drag (only its value changes)
     // Marks being moved to other steps: the step the press was on and its x. What moves is
     // `lane_group`, the marks as they stood at the press, and `lane_sent` the (delta, copy, row)
@@ -402,6 +413,8 @@ pub struct PianoRoll {
     pub lane_labels: Vec<String>,
     /// The lane takes the roll's room under the ruler, and the note grid gives up its own.
     pub lane_fill: bool,
+    /// The lane's rows a third of their height: still seen, while the note grid takes the room.
+    pub lane_small: bool,
     last_rows: Vec<Rect>,
     // A press on a value's bar waiting for its first motion to say what it is: (mark, its step, the
     // press). Sideways it becomes `lane_move`, up or down `lane_drag`.
@@ -517,8 +530,9 @@ pub struct PianoRoll {
     // What the gesture in hand would sound: `audition`.
     audition: Option<(Option<u64>, i32)>,
     /// The loop's start, loop-back and end points, in ticks from the song's start, and whether it
-    /// is on: drawn on the ruler as the timeline draws them (`clip_lane::paint_ruler_loop`). None
-    /// draws nothing.
+    /// is on: drawn on the ruler as the timeline draws them (`clip_lane::paint_ruler_loop`), and
+    /// taken hold of on its upper half as there (`PianoEdit::SetLoop`, `ToggleLoop`). None draws
+    /// nothing, and the whole ruler is the playhead's.
     pub loop_marks: Option<(f64, f64, f64, bool)>,
     // The keys as drawn, by pitch, and the mark beside the one the pointer's row names.
     last_keys: Vec<(i32, Rect)>,
@@ -660,6 +674,7 @@ impl PianoRoll {
             shadow_click: None,
             panning: false,
             scrubbing: false,
+            loop_drag: None,
             lane_drag: None,
             lane_move: None,
             lane_group: Vec::new(),
@@ -669,6 +684,7 @@ impl PianoRoll {
             lane_rows: 1,
             lane_labels: Vec::new(),
             lane_fill: false,
+            lane_small: false,
             last_rows: Vec::new(),
             lane_pending: None,
             lane_field: None,
@@ -1031,13 +1047,14 @@ impl PianoRoll {
         self.fit_grid(lo, hi, (view_h - crate::ts(RULER_H) - self.lane_height(view_h)).max(1.0));
     }
 
-    // The lane's height in a panel `panel_h` tall: a row's each, and never less than LANE_H; filling
-    // the panel, all of it but the ruler.
+    // The lane's height in a panel `panel_h` tall: a row's each, and never less than LANE_H -- a third
+    // of that while small; filling the panel, all of it but the ruler.
     fn lane_height(&self, panel_h: f32) -> f32 {
         if self.lane_fill {
             (panel_h - crate::ts(RULER_H)).max(crate::ts(LANE_H))
         } else {
-            crate::ts(LANE_H).max(self.lane_rows as f32 * crate::ts(LANE_ROW_H))
+            let full = crate::ts(LANE_H).max(self.lane_rows as f32 * crate::ts(LANE_ROW_H));
+            if self.lane_small { full / 3.0 } else { full }
         }
     }
 
@@ -1574,8 +1591,42 @@ impl PianoRoll {
         } else if resp.hover_pos().is_some_and(|q| path_at(q).is_some()) {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
         }
+        // --- the loop's points: the ruler is split as the timeline's is, its upper half the loop's --
+        //     a point drags, the band between them moves all three -- and its lower half the
+        //     playhead's. A press on the loop never scrubs. ---
+        let loop_half = |q: Pos2| ruler.contains(q) && q.y < ruler.center().y;
+        let loop_xs = self.loop_marks.map(|(a, r, b, _)| (x_of(a - start_beat), x_of(r - start_beat), x_of(b - start_beat)));
+        let on_band = |q: Pos2| loop_half(q) && loop_xs.is_some_and(|xs| LoopGrab::in_band(q.x, xs));
+        let on_point = |q: Pos2| loop_half(q) && loop_xs.is_some_and(|xs| LoopGrab::near(q.x, xs));
+        // a loop point is a tick: on the grid as drawn while `snap` is on, and on a step while it is off
+        let loop_snap = |t: f64| (t / quantum).round() * quantum;
+        if !primary_down || !resp.is_pointer_button_down_on() {
+            self.loop_drag = None;
+        } else if ui.input(|i| i.pointer.primary_pressed()) {
+            if let (Some(o), Some(xs), Some((ls, ..))) = (press.filter(|&o| loop_half(o)), loop_xs, self.loop_marks) {
+                self.loop_drag = LoopGrab::at(o.x, xs, start_beat + beat_of(o.x) - ls).map(|g| LoopHold::new(g, o));
+            }
+        }
+        if let (Some(mut hold), Some((ls, lr, le, _))) = (self.loop_drag, self.loop_marks) {
+            // only as they move: a press that moves none is a click, which seeks (below)
+            if let Some(cur) = resp.interact_pointer_pos().or_else(|| resp.hover_pos()) {
+                let click_dist = ui.ctx().options(|o| o.input_options.max_click_dist);
+                if let Some((a, r, b)) = hold.drag_to(cur, click_dist, (ls, lr, le), start_beat + beat_of(cur.x), loop_snap) {
+                    edits.push(PianoEdit::SetLoop { start: a, repeat: r, end: b });
+                }
+            }
+            self.loop_drag = Some(hold);
+            ui.ctx().set_cursor_icon(if matches!(hold.grab, LoopGrab::Band(_)) { egui::CursorIcon::Grabbing } else { egui::CursorIcon::ResizeHorizontal });
+        } else if let Some(q) = resp.hover_pos() {
+            // the pointer says what the loop's half does, which nothing drawn there does
+            if on_point(q) {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+            } else if on_band(q) {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+            }
+        }
         // --- ruler scrub ---
-        if primary_down && press_in_ruler {
+        if primary_down && press_in_ruler && self.loop_drag.is_none() {
             self.scrubbing = true;
         } else if !primary_down {
             self.scrubbing = false;
@@ -1591,9 +1642,24 @@ impl PianoRoll {
                 edits.push(PianoEdit::Seek { tick: seek_at(cur.x) });
             }
         }
+        // A double click on the loop's band switches it on or off, and anywhere else on the ruler but
+        // a loop point plays from there; a click on the band seeks, as its press took hold of the band.
         if resp.double_clicked() {
             if let Some(p) = resp.interact_pointer_pos().filter(|p| ruler.contains(*p)) {
-                edits.push(PianoEdit::PlayFrom { tick: seek_at(p.x) });
+                if on_band(p) {
+                    edits.push(PianoEdit::ToggleLoop);
+                } else if !on_point(p) {
+                    edits.push(PianoEdit::PlayFrom { tick: seek_at(p.x) });
+                }
+            }
+        } else if resp.clicked() {
+            if let Some(p) = resp.interact_pointer_pos().filter(|&p| on_band(p) && !on_point(p)) {
+                edits.push(PianoEdit::Seek { tick: seek_at(p.x) });
+            }
+        }
+        if resp.secondary_clicked() {
+            if let Some(p) = resp.interact_pointer_pos().filter(|p| ruler.contains(*p)) {
+                edits.push(PianoEdit::RulerMenu { at: loop_snap(start_beat + beat_of(p.x)).max(0.0) });
             }
         }
         // A press on the keyboard holds a key; the hold follows the pointer over the keys, the black

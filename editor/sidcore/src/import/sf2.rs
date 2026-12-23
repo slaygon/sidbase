@@ -686,6 +686,9 @@ struct VariantKey {
 
 type CurveData = (Vec<CurveRow>, usize, Option<Vec<u8>>, u8);
 
+/// The steps the tables the lanes are cut from hold between them. Each lane takes its own with it.
+const STAGE: usize = 4096;
+
 /// Everything the lowering accumulates.
 pub struct Lowering<'a> {
     raw: &'a [u8],
@@ -703,7 +706,7 @@ pub struct Lowering<'a> {
     curves: std::collections::HashMap<(bool, u16), CurveData>,
     wave_cache: std::collections::HashMap<(u8, bool), (usize, usize)>,
     wave_content: std::collections::HashMap<(Vec<(u8, u8)>, usize), (usize, usize)>,
-    pitch_content: std::collections::HashMap<(Vec<(u8, u8)>, usize), usize>,
+    pitch_content: std::collections::HashMap<(Vec<(u8, u8)>, usize, u8), usize>,
     arp_cache: std::collections::HashMap<(u8, u8), usize>,
     arp_content: std::collections::HashMap<(Vec<u8>, usize, u8), usize>,
     pulse_cache: std::collections::HashMap<u8, usize>,
@@ -770,6 +773,15 @@ impl<'a> Lowering<'a> {
                 self.lanes.len() - 1
             }
         }
+    }
+    /// Room for a lane of `n` steps, and where it is.
+    fn stage(&mut self, n: usize) -> Result<usize, String> {
+        let rs = self.wt_cur;
+        if rs + n + 1 > STAGE {
+            return Err(format!("its wave and arpeggio programs take more than {STAGE} steps together"));
+        }
+        self.wt_cur = rs + n + 1;
+        Ok(rs)
     }
     fn cmd_ref(&mut self, row: (u8, u8, u8)) -> Result<u8, String> {
         if let Some(i) = self.cmd_rows.iter().position(|r| *r == row) {
@@ -839,44 +851,40 @@ impl<'a> Lowering<'a> {
         // gives it.
         rows.insert(0, (if osc_reset { 0x09 } else { 0x01 }, 0x00));
         rrep += 1; // every row shifted; the trigger frame is never looped back to
-        let plen = rows.len().max(1);
         let key = (rows.clone(), rrep);
         if !self.wave_content.contains_key(&key) {
-            let rs = self.wt_cur;
-            if rs + plen + 1 > self.wave_t.len() {
-                return Err(format!("wave/pitch table overflow at row {rs} (256 rows)"));
-            }
-            for (k, &(wf, nt)) in rows.iter().enumerate() {
-                self.wave_t[rs + k] = wf;
+            // Each column a lane of its own, as long as it has to be at a Speed of its own.
+            let (wave, rep, speed) = folded(&rows.iter().map(|r| r.0).collect::<Vec<_>>(), rrep);
+            let rs = self.stage(wave.len())?;
+            self.wave_t[rs..rs + wave.len()].copy_from_slice(&wave);
+            let wl = self.lane(LaneKey::Table {
+                kind: TableKind::Wave, start: rs, end: rs + wave.len(), repeat: rs + rep, speed,
+            });
+            let notes: Vec<(u8, u8)> = rows.iter().map(|&(_, nt)| {
                 let (v, fixed, clamped) = map_note(nt);
                 if clamped {
                     self.notes.changed(N_NOTE_CLAMP, 1);
                 }
-                self.arp_t[rs + k] = v;
-                self.fixed_t[rs + k] = fixed;
-            }
-            let end = rs + plen;
-            self.wt_cur = end + 1;
+                (v, fixed)
+            }).collect();
             // An arp program that never transposes and never pins an absolute note does nothing:
-            // the player walks it every frame to add zero. The rows are shared with the wave lane,
-            // so parking costs no rows back -- what it drops is the lane, the column entry and the
-            // per-frame walk.
-            let notes: Vec<(u8, u8)> =
-                rows.iter().map(|&(_, nt)| { let m = map_note(nt); (m.0, m.1) }).collect();
+            // the player walks it every frame to add zero.
             let inert = notes.iter().all(|&(v, f)| v == 0 && f == 0);
-            let wl = self.lane(LaneKey::Table {
-                kind: TableKind::Wave, start: rs, end, repeat: rs + rrep, speed: 0,
-            });
             let mut pl = self.dummy;
             if !inert {
                 // The pitch lane is cached on its own content: two programs differing only in the
                 // waveform column share a note column.
-                let pk = (notes, rrep);
+                let pk = folded(&notes, rrep);
                 pl = match self.pitch_content.get(&pk) {
                     Some(&i) => i,
                     None => {
+                        let rs = self.stage(pk.0.len())?;
+                        for (k, &(v, fixed)) in pk.0.iter().enumerate() {
+                            self.arp_t[rs + k] = v;
+                            self.fixed_t[rs + k] = fixed;
+                        }
                         let i = self.lane(LaneKey::Table {
-                            kind: TableKind::Arp, start: rs, end, repeat: rs + rrep, speed: 0,
+                            kind: TableKind::Arp, start: rs, end: rs + pk.0.len(), repeat: rs + pk.1, speed: pk.2,
                         });
                         self.pitch_content.insert(pk, i);
                         i
@@ -901,14 +909,10 @@ impl<'a> Lowering<'a> {
         let plen = offs.len().max(1);
         let ck = (offs.clone(), rel, xx.min(15));
         if !self.arp_content.contains_key(&ck) {
-            let rs = self.wt_cur;
-            if rs + plen + 1 > self.arp_t.len() {
-                return Err(format!("arp table overflow at row {rs} (256 rows)"));
-            }
+            let rs = self.stage(plen)?;
             for (k, &o) in offs.iter().enumerate() {
                 self.arp_t[rs + k] = o;
             }
-            self.wt_cur = rs + plen + 1;
             // The lane speed byte's high nibble is extra frames per row, so p1 maps straight on:
             // both mean "hold this row p1+1 frames" -- every row but the first, which driver 11
             // counts from p1 alone: 1st Frame Arp's SidFactory2 rule, an import's by its origin.
@@ -1633,6 +1637,7 @@ fn remap_seq(s: &[u8], remap: &[usize]) -> Vec<u8> {
     o
 }
 
+use super::folded;
 use serde_json::{json, Value};
 
 impl<'a> Lowering<'a> {
@@ -1828,8 +1833,8 @@ pub fn import(raw: &[u8]) -> Result<(Value, super::Notes), String> {
     let c = parse(raw)?;
     let mut lw = Lowering {
         raw, c,
-        arp_t: vec![0; 256], wave_t: vec![0; 256], pulse_t: vec![0; 256], filt_t: vec![0; 256],
-        fixed_t: vec![0; 256], fctl_t: vec![0; 256],
+        arp_t: vec![0; STAGE], wave_t: vec![0; STAGE], pulse_t: vec![0; STAGE], filt_t: vec![0; STAGE],
+        fixed_t: vec![0; STAGE], fctl_t: vec![0; STAGE],
         wt_cur: 1,
         lanes: Vec::new(), dummy: 0,
         curves: Default::default(),

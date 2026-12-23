@@ -266,13 +266,86 @@ enum DragMode {
 }
 
 // A ruler loop-range grab: an edge handle, or the band itself (carrying the grab offset in beats so
-// the whole range slides under the pointer).
+// the whole range slides under the pointer). The timeline's ruler and the piano roll's share it.
 #[derive(Clone, Copy)]
-enum LoopGrab {
+pub(crate) enum LoopGrab {
     Start,
     Repeat,
     End,
     Band(f64),
+}
+
+// How far either side of a loop point a press takes hold of it.
+pub(crate) const LOOP_GRAB: f32 = 6.0;
+
+impl LoopGrab {
+    // Whether `x` is within reach of one of the three points, drawn at `xs` (start, loop-back, end).
+    pub(crate) fn near(x: f32, (lhx, mhx, rhx): (f32, f32, f32)) -> bool {
+        (x - lhx).abs() <= LOOP_GRAB || (x - mhx).abs() <= LOOP_GRAB || (x - rhx).abs() <= LOOP_GRAB
+    }
+
+    // Whether `x` is on the band between the start and the end, clear of their reach.
+    pub(crate) fn in_band(x: f32, (lhx, _, rhx): (f32, f32, f32)) -> bool {
+        x > lhx + LOOP_GRAB && x < rhx - LOOP_GRAB
+    }
+
+    // What a press at `x` takes hold of: the nearest point within reach -- the loop-back point on a
+    // tie, so a coincident start/loop-back grabs the loop-back and pulling it right opens an intro --
+    // else the band, `off` beats from the start to where it was pressed.
+    pub(crate) fn at(x: f32, xs: (f32, f32, f32), off: f64) -> Option<LoopGrab> {
+        let (lhx, mhx, rhx) = xs;
+        let cands = [(LoopGrab::Repeat, (x - mhx).abs()), (LoopGrab::Start, (x - lhx).abs()), (LoopGrab::End, (x - rhx).abs())];
+        cands.into_iter().filter(|&(_, d)| d <= LOOP_GRAB).min_by(|a, b| a.1.total_cmp(&b.1)).map(|(g, _)| g)
+            .or_else(|| Self::in_band(x, xs).then_some(LoopGrab::Band(off)))
+    }
+
+    // The three points with this grab dragged to `beat`, `snap` putting a beat on the grid.
+    pub(crate) fn points(self, (ls, lr, le): (f64, f64, f64), beat: f64, snap: impl Fn(f64) -> f64) -> (f64, f64, f64) {
+        let cur = snap(beat).max(0.0);
+        match self {
+            LoopGrab::Start => (cur.min(lr), lr, le),
+            // loop-back is free in [0, end), stopping a beat short of the end -- a loop with nothing
+            // between the two has nothing to play round, so a player plays on past it -- and if it
+            // crosses below start, pull start down with it.
+            LoopGrab::Repeat => { let m = cur.min((le - 1.0).max(0.0)); (ls.min(m), m, le) }
+            // the end is free past the first beat, and dragged onto loop-back or before it, takes
+            // loop-back to the beat before it, for the same reason -- and start with it
+            LoopGrab::End => {
+                let e = cur.max(1.0);
+                let m = lr.min(e - 1.0);
+                (ls.min(m), m, e)
+            }
+            LoopGrab::Band(off) => {
+                let ns = snap(beat - off).max(0.0);
+                let d = ns - ls;
+                (ns, lr + d, le + d)
+            }
+        }
+    }
+}
+
+// A press on the loop, held: what it took hold of and where it landed. It sets no point until the
+// pointer has gone past a click, so a click on the band moves the playhead alone -- the band's snap
+// would otherwise move a loop whose points the grid does not hold -- and then only a point that
+// moves, so a press that moves none reports nothing for a caller to record.
+#[derive(Clone, Copy)]
+pub(crate) struct LoopHold {
+    pub(crate) grab: LoopGrab,
+    from: Pos2,
+    dragged: bool,
+}
+
+impl LoopHold {
+    pub(crate) fn new(grab: LoopGrab, from: Pos2) -> Self {
+        LoopHold { grab, from, dragged: false }
+    }
+
+    // The points the pointer at `p`, over `beat`, sets: None while it sets none.
+    pub(crate) fn drag_to(&mut self, p: Pos2, click_dist: f32, pts: (f64, f64, f64), beat: f64, snap: impl Fn(f64) -> f64) -> Option<(f64, f64, f64)> {
+        self.dragged |= p.distance(self.from) > click_dist;
+        let new = self.grab.points(pts, beat, snap);
+        (self.dragged && new != pts).then_some(new)
+    }
 }
 
 // A press on the range: what it holds, where it landed, and whether it has moved past a click -- a
@@ -348,7 +421,7 @@ pub struct LaneView {
     mid_pan: bool,
     scrub: bool,
     /// A loop-range grab in progress (edge handle or the band being slid).
-    loop_drag: Option<LoopGrab>,
+    loop_drag: Option<LoopHold>,
     /// A Shift press on the strip above the ruler or on the ruler, held: the range's gesture.
     range_grab: Option<RangeGrab>,
     /// A Ctrl+drag on the ruler, from the beat it was pressed at: let go, the view zooms to it.
@@ -1971,14 +2044,13 @@ impl LaneView {
         // The ruler is split as Cubase's is: its upper half is the loop's, and
         // its lower half -- with the playhead's arrow in the gutter above the ruler -- the
         // playhead's, wherever the loop stands, so a playhead standing on a loop point still drags.
-        const LOOP_GRAB: f32 = 6.0;
         let gutter = Rect::from_min_max(Pos2::new(ruler_rect.left(), rect.top()), Pos2::new(ruler_rect.right(), ruler_rect.top()));
         let loop_half = |p: Pos2| ruler_rect.contains(p) && p.y < ruler_rect.center().y;
         let on_ruler = |p: Pos2| ruler_rect.contains(p) || gutter.contains(p);
         let (ls, lr, le) = loop_region;
-        let (lhx, mhx, rhx) = (beat_to_x(ls), beat_to_x(lr), beat_to_x(le));
-        let in_band = |x: f32| x > lhx + LOOP_GRAB && x < rhx - LOOP_GRAB;
-        let near_marker = |x: f32| (x - lhx).abs() <= LOOP_GRAB || (x - mhx).abs() <= LOOP_GRAB || (x - rhx).abs() <= LOOP_GRAB;
+        let loop_xs = (beat_to_x(ls), beat_to_x(lr), beat_to_x(le));
+        let in_band = |x: f32| LoopGrab::in_band(x, loop_xs);
+        let near_marker = |x: f32| LoopGrab::near(x, loop_xs);
         let press_on_loop = phover.map_or(false, |p| loop_half(p) && (near_marker(p.x) || in_band(p.x)));
         // --- the range: a Shift+drag over the strip above the ruler or over the ruler draws it, or
         //     moves the end it was pressed on, and a Shift+click on it takes it off; a plain drag
@@ -2060,31 +2132,19 @@ impl LaneView {
             self.loop_drag = None;
         } else if prim_pressed && !zoom && !range_press {
             if let Some(pp) = phover.filter(|p| loop_half(*p)) {
-                // Nearest of the three markers within grab range (loop-back wins ties, so a coincident
-                // start/loop-back grabs the loop-back and pulling it right opens an intro); else the band.
-                let cands = [(LoopGrab::Repeat, (pp.x - mhx).abs()), (LoopGrab::Start, (pp.x - lhx).abs()), (LoopGrab::End, (pp.x - rhx).abs())];
-                self.loop_drag = cands.into_iter().filter(|&(_, d)| d <= LOOP_GRAB).min_by(|a, b| a.1.total_cmp(&b.1)).map(|(g, _)| g)
-                    .or_else(|| if in_band(pp.x) { Some(LoopGrab::Band(x_to_beat(pp.x) - ls)) } else { None });
+                self.loop_drag = LoopGrab::at(pp.x, loop_xs, x_to_beat(pp.x) - ls).map(|g| LoopHold::new(g, pp));
             }
         }
         // the loop's points, as the playhead, snap to the lines the zoom draws
-        if let Some(grab) = self.loop_drag {
+        if let Some(mut hold) = self.loop_drag {
             if let Some(pp) = phover.or_else(|| resp.interact_pointer_pos()) {
-                let cur = self.snap_grid(x_to_beat(pp.x)).max(0.0);
-                let (na, nr, nb) = match grab {
-                    LoopGrab::Start => (cur.min(lr), lr, le),
-                    // loop-back is free in [0, end]; if it crosses below start, pull start down with it.
-                    LoopGrab::Repeat => { let m = cur.min(le); (ls.min(m), m, le) }
-                    LoopGrab::End => (ls, lr, cur.max(lr)),
-                    LoopGrab::Band(off) => {
-                        let ns = (self.snap_grid(x_to_beat(pp.x) - off)).max(0.0);
-                        let d = ns - ls;
-                        (ns, lr + d, le + d)
-                    }
-                };
-                edits.push(TimelineEdit::SetLoop { start: na, repeat: nr, end: nb });
+                let click_dist = ui.ctx().options(|o| o.input_options.max_click_dist);
+                if let Some((na, nr, nb)) = hold.drag_to(pp, click_dist, (ls, lr, le), x_to_beat(pp.x), |b| self.snap_grid(b)) {
+                    edits.push(TimelineEdit::SetLoop { start: na, repeat: nr, end: nb });
+                }
             }
-            let icon = if matches!(grab, LoopGrab::Band(_)) { egui::CursorIcon::Grabbing } else { egui::CursorIcon::ResizeHorizontal };
+            self.loop_drag = Some(hold);
+            let icon = if matches!(hold.grab, LoopGrab::Band(_)) { egui::CursorIcon::Grabbing } else { egui::CursorIcon::ResizeHorizontal };
             ui.ctx().set_cursor_icon(icon);
         } else if !range_press && !range_keys && !zoom && self.zoom_drag.is_none() {
             // and the pointer says what the loop's half does, which nothing drawn on the ruler

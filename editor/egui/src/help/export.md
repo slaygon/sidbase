@@ -39,6 +39,9 @@ region for a demo or a game to keep clear instead of two. It writes the same reg
 slightly different cycles, which changes a note's level no more than loading the player at
 another address does.
 
+The song's first step comes a frame or two after the player's first call: the first notes' hard
+restart runs there.
+
 Under these settings the page shows roughly how many bytes the export comes to, and the memory
 it occupies.
 
@@ -109,8 +112,10 @@ cycles. This gives the cycles back, and the fidelity with them.
 
 Switches off, together: GoatTracker's pulse skip on a tick's gatetimer frame (+18 cycles a frame)
 and its full effect order on the fetch frame (up to +49 on a peak frame); SidFactory2's
-gate-on-the-next-frame (21 cycles a frame), its pulse walk on the fetch frame (+9) and its
-hard-restart pulse hold; a cutoff curve's three low bits, which **Cutoff curves** at *11 bits*
+gate-on-the-next-frame (21 cycles a frame) and its pulse walk on the fetch frame (+9); SID-Wizard's
+gate change on the tick and its frame's wait before a tied or sliding note's pitch; the effects on a
+tick's own frame, both of theirs; the pulse hold of [HR window](settings.md#hr-window) at *Pulse
+held*; a cutoff curve's three low bits, which **Cutoff curves** at *11 bits*
 sends (about 20 cycles a frame); and the per-program filter routing of the filter rule *Any voice,
 routing per program*.
 
@@ -127,5 +132,5 @@ for the preview: what you set aside cannot change what you hear.
 With the locators on, they decide what the export plays, whatever **Last clip wins** is set to: it
 starts at the locator start point, plays to the locator end point and goes back to the locator loop
 point, every voice together. What lies before the locator start point or past the locator end point
-is left out, and the export starts with the tempo, swing, volume and filter in force at the locator
-start point. Otherwise it plays the whole song.
+is left out, and the export sounds as the editor does when you play from the locator start point.
+Otherwise it plays the whole song.

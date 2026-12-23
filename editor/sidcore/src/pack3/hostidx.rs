@@ -17,10 +17,11 @@
 //! means "spent", never "the start of the stream".
 //!
 //! The decode is byte-directed and takes no axis set. Every prefix has its own value range in the
-//! sequence grammar ($bf escape, $c0-$ff command, $a0-$af instrument, $b0-$b6 the other prefixes,
+//! sequence grammar ($bf escape, $c0-$ff command, $a0-$af instrument, $b0-$be the other prefixes,
 //! $80-$9f duration, $00-$7f terminator), so a stream decodes the same way whatever code paths the
 //! player was built with; what the code paths decide is which constructs the packer can emit, not
-//! how a byte reads.
+//! how a byte reads. What a Note start prefix says is the song's own (`Nst::read`).
+use super::nst::{Nst, Op};
 use super::Packed;
 
 /// One tick of one sequence, as the host reads the engine back at that tick.
@@ -57,6 +58,8 @@ pub struct Tick {
     pub glide: bool,
     /// The frames a late note's `$b7 nn` puts its fetch and its init behind the tick, 0 for none.
     pub late: u8,
+    /// What the event's `$b8`-`$be` does to the voice's Note start switches.
+    pub nst: Op,
 }
 
 /// One orderlist step of one voice: which sequence, at what transpose, over which absolute ticks.
@@ -117,8 +120,9 @@ pub struct HostIndex {
     pub ticks: [u32; 3],
 }
 
-/// Decode one baked sequence into a row per tick.
-pub fn index_seq(s: &[u8]) -> Result<Vec<Tick>, String> {
+/// Decode one baked sequence into a row per tick. `held` is `INS_HELD`, which takes bit 7 of an escaped
+/// instrument for its own, and `nst` the song's Note start commands.
+pub fn index_seq(s: &[u8], held: bool, nst: &Nst) -> Result<Vec<Tick>, String> {
     let mut out: Vec<Tick> = Vec::new();
     let at = |i: usize| -> Result<u8, String> {
         s.get(i).copied().ok_or_else(|| format!("stream ran off its end at {i}"))
@@ -155,17 +159,18 @@ pub fn index_seq(s: &[u8]) -> Result<Vec<Tick>, String> {
                 break;
             }
         }
-        // ---- the instrument, then the $b1-$b6 prefixes; `$b0 nn` re-enters at `.ins2`, so
+        // ---- the instrument, then the $b1-$be prefixes; `$b0 nn` re-enters at `.ins2`, so
         // an instrument escape may itself be followed by a glide or accent prefix.
         let mut seen_instr = false;
-        let (mut glide, mut late) = (false, 0u8);
+        let (mut glide, mut late, mut switches) = (false, 0u8, Op::NONE);
         loop {
             if b == 0xb0 {
                 y += 1;
-                instr = Some(at(y)?);
+                let nn = at(y)?;
+                instr = Some(if held { nn & 0x7f } else { nn });
                 y += 1;
                 b = at(y)?;
-                seen_instr = true;
+                seen_instr = !held || nn & 0x80 == 0;
                 continue;
             }
             if (0xa0..0xb0).contains(&b) {
@@ -187,6 +192,12 @@ pub fn index_seq(s: &[u8]) -> Result<Vec<Tick>, String> {
                         late = at(y + 1)?;
                     }
                     y += 2;
+                    b = at(y)?;
+                }
+                0xb8..=0xbe => {
+                    let (op, n) = nst.read(&s[y..]).ok_or_else(|| format!("the prefix ${b:02x} at {y} names no Note start command of the song's"))?;
+                    switches = switches.then(op);
+                    y += n;
                     b = at(y)?;
                 }
                 _ => break,
@@ -211,7 +222,7 @@ pub fn index_seq(s: &[u8]) -> Result<Vec<Tick>, String> {
         y += 1;
         let next_off = if at(y)? == 0 { 0 } else { y as u8 };
         for k in 0..d {
-            out.push(Tick { next_off, dur_left: d - 1 - k, instr, dur: d, off, term, cmd, sel: seen_instr, tie, glide, late });
+            out.push(Tick { next_off, dur_left: d - 1 - k, instr, dur: d, off, term, cmd, sel: seen_instr, tie, glide, late, nst: switches });
         }
         if next_off == 0 {
             break;
@@ -224,7 +235,7 @@ pub fn index_seq(s: &[u8]) -> Result<Vec<Tick>, String> {
 pub fn build(p: &Packed) -> Result<HostIndex, String> {
     let mut seq = Vec::with_capacity(p.seqs.len());
     for (i, s) in p.seqs.iter().enumerate() {
-        seq.push(index_seq(s).map_err(|e| format!("sequence {i}: {e}"))?);
+        seq.push(index_seq(s, p.axes.ins_held, &p.nst).map_err(|e| format!("sequence {i}: {e}"))?);
     }
     let mut ol: [Vec<OlStep>; 3] = Default::default();
     let mut loop_tick = [0u32; 3];
@@ -367,6 +378,24 @@ impl HostIndex {
         Some((step, row, looped))
     }
 
+    /// What voice `v`'s Note start switches are set to (`nst`) once every event that begins before `tick`
+    /// has been played, from the top.
+    pub fn switched(&self, v: usize, tick: u32) -> u8 {
+        let over = |from: u32, to: u32, state: u8| {
+            let begun = self.ol[v].iter().filter(|s| s.t0 < to && from < s.t0 + s.ticks)
+                .flat_map(|s| self.seq[s.seq as usize].iter().zip(s.t0..))
+                .filter(|(r, t)| r.nst != Op::NONE && r.dur_left + 1 == r.dur && (from..to).contains(t));
+            begun.fold(state, |x, (r, _)| r.nst.on(x))
+        };
+        let end = self.ol[v].last().map_or(0, |s| s.t0 + s.ticks);
+        let state = over(0, tick.min(end), 0);
+        // past it round the loop, where one pass leaves what every other does
+        match self.wrap(v, tick).filter(|_| tick >= end) {
+            Some(t) => over(self.loop_tick[v], t, state),
+            None => state,
+        }
+    }
+
     /// The sticky instrument the engine shows, resolving the sequence's own value against the
     /// step's incoming carry for the pass this tick is on.
     pub fn instr(&self, step: &OlStep, row: &Tick, looped: bool) -> u8 {
@@ -374,3 +403,4 @@ impl HostIndex {
             .unwrap_or(if looped { step.instr_in_loop } else { step.instr_in })
     }
 }
+

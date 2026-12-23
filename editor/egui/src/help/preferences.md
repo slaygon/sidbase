@@ -108,3 +108,25 @@ How the emulated SID behaves: never in the song or the export.
 ### DAC leakage
 
 A voice whose envelope reads 0 still passes its waveform faintly, so a silent voice hard-synced to an arpeggiating one plays that arpeggio. Measured on real C64s, **the 6581 does this, at about -43 dB, and the 8580 does not**: **By chip** leaks on the 6581 only, and **On** and **Off** force it. sidplayfp, VICE, JSIDPlay2 and WebSid play both chips without it. Not kept between runs.
+
+## USBSID-Pico
+
+SID chips on a USBSID-Pico board, played by the board's own clock, each write on the cycle the player made it, as a C64 plays the export. Kept between runs.
+
+### Plays on
+
+The board's SIDs are numbered as the board numbers them; beside them, the chips it reports. Switching stops the song.
+
+While the board plays, the computer's audio carries only the metronome and the file window, held back to be heard with the board. The two are lined up as they leave the board and the computer, so anything only one of them goes through, such as a TV, wireless headphones or a digital mixer, puts them apart by its own delay.
+
+A key is heard after about 30 ms, 20 with **Low latency**. While the computer's audio plays, a key waits as long as that audio takes to be heard.
+
+The emulated chip plays instead, with [D05](errors.md#d05-usbsid-pico-not-playing) in the status bar, where the board:
+- is unplugged, or used by another program;
+- waits for its chips to be confirmed in its own configuration tool.
+
+A live note can catch the ADSR delay bug on the board's chip, where the emulated chip is spared it.
+
+### Hear
+
+While the board plays: **The emulation** plays the emulated chip on the computer's audio and silences the board's voices, so the two compare on the same playback. It changes at once.

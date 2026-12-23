@@ -42,28 +42,33 @@ ROOT = os.path.dirname(HERE)
 PROFILES = {}
 
 # player3.s's axes, in the source's own order of declaration (its header comment lists them).
-# Six are derived inside the source from the others (`PFX3`, `BPFX`, `FX_ANY`, `FX_TAILS`, `SWING`
-# when a swing-retargeting command implies the table reload, and `CMD_FXRESET` when a bend's arrival
-# needs its handler); `RT_SKIP` carries a default of 1. Those keep their derivation -- it is
+# Seven are derived inside the source from the others (`PFX3`, `BPFX`, `FX_ANY`, `FX_TAILS`, `SWING`
+# when a swing-retargeting command implies the table reload, `CMD_FXRESET` when a bend's arrival
+# needs its handler, and `NST_PK` where a window that holds the pulse meets a program the notes leave
+# running); `RT_SKIP` carries a default of 1. Those keep their derivation -- it is
 # emitted as an `.equ` over the other axes, so the rule has one home and a caller that binds the
 # derived name overrides it, which is asm6502's own rule for `.equ`. Every other axis defaults to
 # 0, so a caller binds only the code paths its song reaches -- exactly what `pack3` writes into
 # `song_defs.inc` for c2.
 AXES_PLAYER3 = (
     # the walk
-    "CMDS", "CMD2", "CMD_ESC", "INSTR_ESC", "TRANSPOSE", "TIE", "TIE_GT", "SWING", "GATE_TICK", "NDL",
-    # an export from the loop's start (Last clip wins): init's rows, and the swing's step (a value)
-    "START_ROWS", "START_PHASE",
+    "CMDS", "CMD2", "CMD_ESC", "INSTR_ESC", "TRANSPOSE", "TIE", "TIE_GT", "SWING", "GATE_TICK", "GATE_ON_TICK", "NDL",
+    # the Note start command: its form, and the bit each switch sets in the voice's byte (values)
+    "NST", "NST_TAB", "NST_LONG", "NST_ON", "NST_P", "NST_C", "NST_H", "NST_R",
+    # an export from the loop's start (Last clip wins): init's rows, the swing's step (a value), and how
+    # many bytes init puts in of what playing to the start leaves (values)
+    "START_ROWS", "START_PHASE", "START_STATE", "START_PLAY", "START_CHIP",
+    "START_HELD0", "START_HELD1", "START_HELD2",
     # the hard restart
-    "HR", "NOHR", "LEGATO_INS", "HR_PARK", "GOFF_LATE", "HR_KEEP_FX", "HR_PULSE_HOLD", "NOHR_PULSE_HOLD", "ARP_WALK", "VIB_SF2", "ADSR_SF2", "GATE_FIRST",
+    "HR", "NOHR", "LEGATO_INS", "LEGATO_STOP", "HR_PARK", "GOFF_LATE", "HR_KEEP_FX", "HR_PULSE_HOLD", "NOHR_PULSE_HOLD", "ARP_WALK", "VIB_SF2", "ADSR_SF2", "GATE_FIRST",
     # notes, glide and the effects
     "ACCENT", "KEYON", "GLIDE", "GLIDE_DEFAULT", "GLIDE_FUSED", "GLIDE_FUSED2",
     "FX_VIB", "FX_CVIB", "FX_PORTA", "CALCSPEED", "VIB_CENTRE", "VIB_OFFSET", "WAVE_ACC", "WAVE_ACC_ROW", "FW_KEEP",
     "ARP_TAB", "ARP_SF2", "ARP_STICKY",
     # the filter
-    "FILTER", "FILTER_ANY", "FILT_INT", "FILT_PAGES", "FILT_ROW_ROUTING", "INS_ROUTE", "FILT_LO", "FILT_LAST", "CUT_START",
+    "FILTER", "FILTER_ANY", "FILT_INT", "FILT_PAGES", "FILT_ROW_ROUTING", "INS_ROUTE", "INS_HELD", "FILT_LO", "FILT_LAST", "CUT_START",
     # the frame order (the origins' rules)
-    "RT_SKIP", "FX_ON_FETCH", "FX_ON_HOLD", "FX_LATE", "PULSE_ON_FETCH", "PULSE_SKIP_TICK", "PULSE_SKIP_SEQ", "FETCH_LOADREGS", "FETCH_LADDER", "FETCH_TEST", "FLAG_FOLD", "SEQ_LATE", "CMD_LOW", "PAD_TRIM", "SEQ_SPREAD", "SEQ_SPREAD2", "CMD_PAD", "CMD_VSKIP",
+    "RT_SKIP", "VOICES_DOWN", "FX_ON_FETCH", "FX_ON_HOLD", "FX_LATE", "NOTE_LATE", "PULSE_ON_FETCH", "PULSE_SKIP_TICK", "PULSE_SKIP_SEQ", "FETCH_LOADREGS", "FETCH_LADDER", "FETCH_TEST", "FLAG_FOLD", "SEQ_LATE", "CMD_LOW", "PAD_TRIM", "SEQ_SPREAD", "SEQ_SPREAD2", "CMD_PAD", "CMD_VSKIP",
     # the command handlers
     "CMD_ADSR", "CMD_AD", "CMD_SR", "CMD_VIB", "CMD_VOL", "CMD_CUTOFF", "CMD_FILTER",
     "CMD_FROUTE", "CMD_SWING", "CMD_TEMPO", "CMD_MARK", "CMD_FX", "CMD_FXP", "CMD_FXRESET",
@@ -76,8 +81,11 @@ AXES_PLAYER3 = (
     # multispeed's Instruments mode
     "MULSPEED", "MS_SCHED", "MS_VIB", "MS_FILT", "MS_CLASS", "MS_LANES",
     # derived in the source, kept there
-    "PFX3", "BPFX", "FX_ANY", "FX_TAILS",
+    "PFX3", "BPFX", "FX_ANY", "FX_TAILS", "NST_PK",
 )
+
+# The axes bound to a value and not to 1: the bit a Note start switch sets, an export's counts, a pad's bytes.
+AXIS_VALUES = ("CMD_PAD", "NST_P", "NST_C", "NST_H", "NST_R", "START_PHASE", "START_STATE", "START_PLAY", "START_CHIP")
 
 PROFILES["player3"] = dict(
     src="player/c2/player3.s", out="player/c2/player3.flat.s",
@@ -580,9 +588,14 @@ class Expander:
         family. The flat language has `&`, `|`, `==` and parentheses but no `&&`, `||` or `!`;
         it needs none, because every axis is bound to 0 or 1, so `&`/`|` are the logical
         operators and `(X == 0)` is the negation. That equivalence is why this is a translation
-        and not an interpretation: refuse anything outside the grammar rather than guess.
+        and not an interpretation: refuse anything outside the grammar rather than guess. An axis
+        bound to another value (AXIS_VALUES) is asked as `((X == 0) == 0)` beside an `&&`, where
+        its bits would be and-ed with the rest's.
         """
         t = strip_comment(expr).strip()
+        if "&&" in t:
+            t = re.sub(r"(!\s*)?defined\s*\(\s*(%s)\s*\)" % "|".join(AXIS_VALUES),
+                       lambda m: f"({m[2]} == 0)" if m[1] else f"(({m[2]} == 0) == 0)", t)
         # defined(X) / !defined(X)
         t = re.sub(r"!\s*defined\s*\(\s*(\w+)\s*\)", r"(\1 == 0)", t)
         t = re.sub(r"defined\s*\(\s*(\w+)\s*\)", r"\1", t)

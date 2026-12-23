@@ -24,8 +24,9 @@ costs nothing. The Export page's [packing scheme](export.md#packing-scheme) has 
 |---|---|---|---|
 | [Hard restart (HR)](settings.md#hard-restart-hr) | Off | - | - |
 |  | On | +11 to +44 | - |
-| [HR window](settings.md#hr-window) | Off | - | - |
-|  | On (run program) | -17 | about +6 |
+| [HR window](settings.md#hr-window) | Stopped | - | - |
+|  | Running | about -20 | about +10 |
+|  | Pulse held | -17 to +5 | about the same |
 | [SID write order](settings.md#sid-write-order) | Delay-bug safe | - | - |
 |  | Envelope first | +25 to +80 | about the same |
 |  | Gate first | -8 | a few fewer a frame |
@@ -36,8 +37,9 @@ costs nothing. The Export page's [packing scheme](export.md#packing-scheme) has 
 |---|---|---|---|
 | [Origin](settings.md#origin) | SIDbase | - | - |
 |  | GoatTracker | about -15 | about -4 |
-|  | CensorEd, SID-Wizard | about +40 | about +55 |
+|  | CensorEd | about +40 | about +55 |
 |  | SidFactory2 | about +130 | about +35 |
+|  | SID-Wizard | about +50 | about +15 |
 | [Filter rule](settings.md#filter-rule) | The owner voice seizes it | - | - |
 |  | Any voice seizes it | about -4 | - |
 |  | Any voice, routing per program | about -4 to +40 | - |

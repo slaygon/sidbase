@@ -1,4 +1,21 @@
-// player3.s -- the SIDbase player: GoatTracker 2's frame skeleton carrying the SIDbase payload.
+// player3.s -- the SIDbase player, with GoatTracker 2's frame layout.
+//
+// Copyright (C) 2026 Kenneth Mutka.
+//
+// This file is part of SIDbase, which is free software: you can redistribute it and/or modify it
+// under the terms of the GNU General Public License as published by the Free Software Foundation,
+// either version 2 of the License, or (at your option) any later version. It comes with ABSOLUTELY
+// NO WARRANTY; see COPYING for the details.
+//
+// A .sid file exported from SIDbase contains a copy of this player in binary form. As a special
+// exception, the copyright holder gives you permission to use, copy, change and distribute that copy
+// without restriction and without giving credit, on its own or as part of any project, commercial or
+// not. The exception does not cover this source code.
+//
+// The wave-table walk (in chan), the toneportamento (fx_3), the vibrato (fx_4) and a few shorter
+// stretches are adapted from GoatTracker 2's playroutine, by Cadaver of Covert BitOps, which is not
+// under the GPL: "Use it, or song binaries created from it freely for any purpose, commercial or
+// noncommercial."
 //
 //   * The song is a byte region at BLOB_ADDR: from the first page boundary, the tables, with the
 //     frequency table and the command arrays last. pack3 (editor/sidcore/src/pack3/) writes it as

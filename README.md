@@ -123,7 +123,73 @@ General Public License as published by the Free Software Foundation, either vers
 License, or (at your option) any later version. It comes with ABSOLUTELY NO WARRANTY; see
 `COPYING` for the details.
 
+A `.sid` file exported from SIDbase contains a copy of SIDbase's player in binary form. As a
+special exception, the copyright holder gives you permission to use, copy, change and distribute
+that copy without restriction and without giving credit, on its own or as part of any project,
+commercial or not. The exception does not cover the player's source code, which is under the GNU
+General Public License like the rest of SIDbase.
+
+The songs in `songs/` are music, not source code, and are not under the GNU General Public License.
+They are copyright (C) Kenneth 'Slaygon' Mutka. You may use them in free, non-commercial projects.
+Using them in a commercial product requires the author's permission.
+
 The components SIDbase builds on keep their own licenses, collected in
 `THIRD-PARTY-LICENSES.txt`. egui-daw is under the MIT License (`egui-daw/LICENSE`). A Windows
 build also contains Steinberg's SDK for audio interface drivers, which it uses under version 3
 of the GNU General Public License, so a Windows build as a whole is under version 3.
+
+## The license in plain words
+
+This is a summary of the license above. Where the two differ, the license is what counts.
+
+### SIDbase and its source code
+
+You can:
+
+- Use SIDbase for anything, commercial work included, at no cost.
+- Read the source code, learn from it and change it. You don't have to publish changes you only
+  use yourself.
+- Pass SIDbase on, changed or not, for free or for money.
+- Build something of your own from the source code.
+
+If you pass on SIDbase, or something built from its source code, you have to:
+
+- Keep it under the same license, so that whoever gets it from you can do all of this too.
+- Make the complete source code available to them, your changes included.
+- Keep the copyright notices and the license files with it.
+- Note in the files you've changed that you changed them, and when.
+
+You can't:
+
+- Use SIDbase's source code in a closed-source program that you pass on.
+- Add restrictions of your own, such as "not for commercial use".
+- Hold the authors responsible if something goes wrong. There's no warranty.
+
+The widget kit, `egui-daw`, has simpler rules: you can use it in any program, closed-source ones
+included, as long as its copyright notice and license text go with it.
+
+### The songs in `songs/`
+
+They are Slaygon's music, not source code, and SIDbase's license doesn't cover them. Open them in
+SIDbase to hear them and see how they are made. You can use them in a free, non-commercial project,
+such as a demo, but ask the author before you use one in a commercial product.
+
+The songs on the home page belong to their composers. Ask the composer before you use one of those
+in a commercial product.
+
+### The files you export
+
+The songs you make in SIDbase are yours. You can release or sell the files you export, and use them
+in any project, commercial or not: a demo, a game, a video, an album. You don't have to ask, pay or
+give credit.
+
+- **MIDI, WAV and FLAC** files contain your music and nothing of SIDbase.
+- **`.sid`** files also contain SIDbase's player, in binary form. The exception above covers it, so
+  you can use a `.sid` just as freely.
+
+You can't:
+
+- Do the same with the player's source code. If your project includes it, the rules for the source
+  code apply.
+- Publish somebody else's music without asking them. A song you import, cover or get from another
+  composer is still theirs, whatever you export it as.
